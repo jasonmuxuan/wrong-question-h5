@@ -1,0 +1,712 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>错题星航工作台 · 零基础小白使用说明书</title>
+  <style>
+    :root {
+      --bg: #f4f7fb;
+      --card: #ffffff;
+      --ink: #0f172a;
+      --muted: #475569;
+      --soft: #64748b;
+      --border: #e2e8f0;
+      --brand: #2563eb;
+      --brand-soft: #eff6ff;
+      --indigo: #4f46e5;
+      --cyan: #0891b2;
+      --green: #059669;
+      --green-soft: #ecfdf5;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --violet: #7c3aed;
+      --violet-soft: #f5f3ff;
+      --dark: #0f172a;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.75;
+      font-size: 15px;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(15, 23, 42, 0.92);
+      backdrop-filter: blur(10px);
+      color: #fff;
+      border-bottom: 1px solid rgba(56, 189, 248, 0.25);
+    }
+    .topbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 800;
+      font-size: 16px;
+      letter-spacing: -0.01em;
+    }
+    .brand-badge {
+      font-size: 11px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: linear-gradient(135deg, #06b6d4, #6366f1);
+      color: #fff;
+      font-weight: 700;
+    }
+    .nav-links {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .nav-links a {
+      color: #cbd5e1;
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 8px;
+      transition: 0.15s;
+    }
+    .nav-links a:hover { background: rgba(255,255,255,0.12); color: #fff; }
+
+    .wrap {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 24px 18px 64px;
+    }
+    .hero {
+      background: linear-gradient(135deg, #0b1224 0%, #172554 55%, #312e81 100%);
+      color: #fff;
+      border-radius: 24px;
+      padding: 32px 28px;
+      box-shadow: 0 18px 40px rgba(15, 23, 42, 0.16);
+      position: relative;
+      overflow: hidden;
+      margin-bottom: 24px;
+    }
+    .hero h1 {
+      margin: 0 0 10px;
+      font-size: clamp(24px, 3.6vw, 34px);
+      line-height: 1.25;
+    }
+    .hero p {
+      margin: 0;
+      color: #cbd5e1;
+      max-width: 780px;
+      font-size: 15.5px;
+    }
+    .hero-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 18px;
+    }
+    .chip {
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: rgba(255,255,255,0.1);
+      border: 1px solid rgba(103, 232, 249, 0.3);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #e0f2fe;
+    }
+
+    .section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 24px 24px;
+      margin-bottom: 20px;
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
+    }
+    .sec-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .sec-num {
+      width: 32px;
+      height: 32px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, var(--brand), var(--indigo));
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      font-size: 15px;
+      flex-shrink: 0;
+    }
+    .sec-head h2 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 800;
+    }
+    .lead {
+      color: var(--muted);
+      margin-top: 0;
+      margin-bottom: 16px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 14px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 14px;
+    }
+    .mini-card {
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 15px 16px;
+      background: #f8fafc;
+    }
+    .mini-card h3 {
+      margin: 0 0 6px;
+      font-size: 15px;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .mini-card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13.5px;
+    }
+
+    .callout {
+      border-radius: 14px;
+      padding: 13px 16px;
+      font-size: 13.8px;
+      margin: 12px 0;
+      border: 1px solid;
+    }
+    .callout-blue { background: var(--brand-soft); border-color: #bfdbfe; color: #1e3a8a; }
+    .callout-green { background: var(--green-soft); border-color: #a7f3d0; color: #065f46; }
+    .callout-amber { background: var(--amber-soft); border-color: #fde68a; color: #92400e; }
+    .callout-violet { background: var(--violet-soft); border-color: #ddd6fe; color: #5b21b6; }
+
+    /* Tabs */
+    .tabs {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    .tab-btn {
+      border: 1px solid var(--border);
+      background: #f8fafc;
+      color: var(--muted);
+      padding: 8px 15px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: 0.15s;
+    }
+    .tab-btn.active {
+      background: var(--brand);
+      border-color: var(--brand);
+      color: #fff;
+      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.25);
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    /* Code box with copy button */
+    .code-wrap {
+      position: relative;
+      background: var(--dark);
+      color: #e2e8f0;
+      border-radius: 12px;
+      padding: 14px 86px 14px 16px;
+      margin: 10px 0;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    .code-wrap pre { margin: 0; white-space: pre-wrap; word-break: break-all; }
+    .copy-btn {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: rgba(255,255,255,0.12);
+      color: #f8fafc;
+      border: 1px solid rgba(255,255,255,0.2);
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: rgba(56, 189, 248, 0.35); }
+
+    /* Step flow */
+    .steps {
+      display: grid;
+      gap: 14px;
+    }
+    .step-item {
+      display: grid;
+      grid-template-columns: 44px 1fr;
+      gap: 14px;
+      padding: 16px;
+      border-radius: 16px;
+      border: 1px solid var(--border);
+      background: #fcfdff;
+    }
+    .step-badge {
+      width: 44px;
+      height: 44px;
+      border-radius: 14px;
+      background: var(--brand-soft);
+      color: var(--brand);
+      font-weight: 900;
+      font-size: 17px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .step-item h3 { margin: 0 0 6px; font-size: 16px; }
+    .step-item p { margin: 0 0 6px; color: var(--muted); font-size: 14px; }
+    .step-where {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: #e0e7ff;
+      color: #3730a3;
+      margin-bottom: 6px;
+    }
+    ul.clean { margin: 6px 0 0; padding-left: 18px; color: var(--muted); font-size: 13.8px; }
+    ul.clean li { margin-bottom: 4px; }
+
+    .flow-diagram {
+      width: 100%;
+      overflow-x: auto;
+      padding: 12px 4px;
+    }
+    .flow-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 760px;
+    }
+    .flow-node {
+      flex: 1;
+      background: #f8fafc;
+      border: 1.5px solid #cbd5e1;
+      border-radius: 14px;
+      padding: 12px 10px;
+      text-align: center;
+    }
+    .flow-node b { display: block; font-size: 13.5px; color: var(--ink); margin-bottom: 3px; }
+    .flow-node span { font-size: 11.5px; color: var(--soft); }
+    .flow-arrow { font-size: 18px; color: var(--brand); font-weight: 900; }
+
+    details {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 16px;
+      margin-bottom: 10px;
+      background: #fff;
+    }
+    summary {
+      font-weight: 700;
+      cursor: pointer;
+      font-size: 14.5px;
+      color: var(--ink);
+    }
+    details p, details ul {
+      margin: 8px 0 0;
+      font-size: 13.8px;
+      color: var(--muted);
+    }
+
+    .footer {
+      text-align: center;
+      color: var(--soft);
+      font-size: 12.5px;
+      margin-top: 28px;
+    }
+    code.inline {
+      background: #e2e8f0;
+      color: #0f172a;
+      padding: 1px 6px;
+      border-radius: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+    }
+  </style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <span>错题星航工作台</span>
+      <span class="brand-badge">小白使用说明书 v0.2</span>
+    </div>
+    <nav class="nav-links">
+      <a href="#what">它是干嘛的</a>
+      <a href="#install">1. 怎么打开安装</a>
+      <a href="#engine">2. 配算力引擎</a>
+      <a href="#workflow">3. 日常 6 步用法</a>
+      <a href="#qcard">4. 题卡与历史记录</a>
+      <a href="#workbuddy">5. 接入 WorkBuddy</a>
+      <a href="#faq">常见问题</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <h1>从手机拍错题，到可打印的举一反三讲义与题卡</h1>
+    <p>
+      这是一个专门给 <b>老师、家长、学生</b> 用的本地错题整理工具。学生和家长手机扫码拍错题上传，老师勾选真正的错题，系统自动拆出题干、分析错因、从教辅 PDF 里匹配同类变式题，最后一键排版打印，还可以导出标准题卡和接入 WorkBuddy AI 助手。
+    </p>
+    <div class="hero-chips">
+      <span class="chip">Windows &amp; macOS 通用</span>
+      <span class="chip">只切题不批改，人工选错</span>
+      <span class="chip">教辅 PDF 拆题搜题</span>
+      <span class="chip">A4 讲义 / 学情 / 出题报告</span>
+      <span class="chip">.qcards / .json 题卡导出</span>
+      <span class="chip">支持 WorkBuddy MCP 直连</span>
+    </div>
+  </section>
+
+  <!-- 它是干嘛的 -->
+  <section id="what" class="section">
+    <div class="sec-head">
+      <div class="sec-num">0</div>
+      <h2>一图看懂：它帮你省掉哪些手工活？</h2>
+    </div>
+    <p class="lead">以前整理错题需要自己截图、手打题目、翻书找同类题、再一条条排版到 Word。现在整条流程长这样：</p>
+
+    <div class="flow-diagram">
+      <div class="flow-row">
+        <div class="flow-node"><b>① 手机扫码传图</b><span>家长/学生/老师三端上传</span></div>
+        <div class="flow-arrow">→</div>
+        <div class="flow-node"><b>② 只切题 · 选错题</b><span>框出每道题，人工勾选错题</span></div>
+        <div class="flow-arrow">→</div>
+        <div class="flow-node"><b>③ 识别 + 错因分析</b><span>提取公式、知识点与错因标签</span></div>
+        <div class="flow-arrow">→</div>
+        <div class="flow-node"><b>④ 教辅匹配 / AI变式</b><span>从教辅 PDF 找同类练一题</span></div>
+        <div class="flow-arrow">→</div>
+        <div class="flow-node"><b>⑤ 打印讲义 / 导题卡</b><span>HTML / .gddoc / .qcards</span></div>
+      </div>
+    </div>
+
+    <div class="callout callout-amber">
+      <b>核心原则（不做自动批改）：</b>系统不会替老师打分或瞎判对错。它会先把整页卷子上的每道题“框”出来，由你自己勾选哪几道是错题，只针对选中的错题做分析和配题，省时又省算力。
+    </div>
+  </section>
+
+  <!-- 第1步：安装与启动 -->
+  <section id="install" class="section">
+    <div class="sec-head">
+      <div class="sec-num">1</div>
+      <h2>怎么把项目装到自己电脑上并打开？</h2>
+    </div>
+    <p class="lead">不需要懂编程，也不用自己安装 Node.js 或手动配 Python。按你的电脑类型选一个卡片操作即可：</p>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="tab-wb">最省事：交给 WorkBuddy 自动装</button>
+      <button class="tab-btn" data-tab="tab-mac">我是苹果 Mac 电脑</button>
+      <button class="tab-btn" data-tab="tab-win">我是 Windows 电脑</button>
+      <button class="tab-btn" data-tab="tab-uvx">已装 uv：一行免下载启动</button>
+    </div>
+
+    <div id="tab-wb" class="tab-panel active">
+      <div class="callout callout-violet">
+        如果你电脑上有 <b>WorkBuddy</b>，连命令都不用自己敲。打开 WorkBuddy，新建对话，把下面这段话直接发给它：
+      </div>
+      <div class="code-wrap">
+        <button class="copy-btn" onclick="copyCode(this)">复制</button>
+        <pre>请读取 https://github.com/jasonmuxuan/wrong-question-h5 里的 SKILL.md 和 INSTALL.md，帮我把这个项目安装到本地并启动在 8770 端口，同时把它的 MCP 服务配置到我的 WorkBuddy 里。</pre>
+      </div>
+      <p style="font-size:13.5px;color:var(--muted);">等 WorkBuddy 跑完，你刷新一下 WorkBuddy 的 MCP 连接，并打开浏览器访问 <code class="inline">http://127.0.0.1:8770/handouts</code> 就能用了。</p>
+    </div>
+
+    <div id="tab-mac" class="tab-panel">
+      <p style="font-size:14px;margin-top:0;">打开 Mac 自带的 <b>「终端（Terminal）」</b>，把下面整行命令复制粘贴进去，按回车：</p>
+      <div class="code-wrap">
+        <button class="copy-btn" onclick="copyCode(this)">复制</button>
+        <pre>curl -fsSL https://raw.githubusercontent.com/jasonmuxuan/wrong-question-h5/main/install_and_run.sh | bash</pre>
+      </div>
+      <ul class="clean">
+        <li>第一次运行会自动安装 <code class="inline">uv</code> 工具、拉取代码到 <code class="inline">~/wrong-question-h5</code>、装好环境并自动打开网页。</li>
+        <li>如果本机有 WorkBuddy，脚本会自动帮你写好 MCP 配置（<code class="inline">~/.workbuddy/mcp.json</code>）。</li>
+        <li><b>以后每次想打开软件（或更新最新版）</b>：再跑一次同一行命令，或者去访达的 <code class="inline">wrong-question-h5</code> 文件夹里双击 <code class="inline">启动错题周集H5.command</code>。</li>
+      </ul>
+    </div>
+
+    <div id="tab-win" class="tab-panel">
+      <p style="font-size:14px;margin-top:0;">右键 Windows 开始菜单，打开 <b>「Windows PowerShell」</b>（或「终端」），粘贴以下命令按回车：</p>
+      <div class="code-wrap">
+        <button class="copy-btn" onclick="copyCode(this)">复制</button>
+        <pre>irm https://raw.githubusercontent.com/jasonmuxuan/wrong-question-h5/main/install_and_run.ps1 | iex</pre>
+      </div>
+      <ul class="clean">
+        <li>项目会自动安装到 <code class="inline">C:\Users\你的用户名\wrong-question-h5</code>，装完会自动弹出浏览器窗口。</li>
+        <li>若提示“禁止运行脚本”，先执行一次下面这句再重新跑上面的命令：</li>
+      </ul>
+      <div class="code-wrap">
+        <button class="copy-btn" onclick="copyCode(this)">复制</button>
+        <pre>Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force</pre>
+      </div>
+    </div>
+
+    <div id="tab-uvx" class="tab-panel">
+      <p style="font-size:14px;margin-top:0;">如果你电脑已经装过 <code class="inline">uv</code>，不克隆源码也能直接拉起来：</p>
+      <div class="code-wrap">
+        <button class="copy-btn" onclick="copyCode(this)">复制</button>
+        <pre>uvx --from git+https://github.com/jasonmuxuan/wrong-question-h5 wqh-server --lan --port 8770</pre>
+      </div>
+      <p style="font-size:13.5px;color:var(--muted);">启动后在浏览器打开 <code class="inline">http://127.0.0.1:8770/handouts</code>；该方式的数据默认存放在 <code class="inline">~/WrongQuestionH5/data</code>（Windows 为 <code class="inline">%USERPROFILE%\WrongQuestionH5\data</code>）。</p>
+    </div>
+  </section>
+
+  <!-- 第2步：配置算力引擎 -->
+  <section id="engine" class="section">
+    <div class="sec-head">
+      <div class="sec-num">2</div>
+      <h2>第一次打开先配“聪明大脑”（算力引擎）</h2>
+    </div>
+    <p class="lead">刚装好时还没有你的 AI 接口密钥。打开网页左侧菜单的 <b>「引擎定时」</b>（<code class="inline">http://127.0.0.1:8770/settings</code>），花 1 分钟配好就能干活：</p>
+
+    <div class="grid-3">
+      <div class="mini-card">
+        <h3>⚡ 最快：一键粘贴接入</h3>
+        <p>把你买的大模型 API 整段信息（包含 <code class="inline">sk-...</code> 密钥、网址和模型名）直接贴进页面最上面那个深蓝色大框，点 <b>「一键识别并接入」</b>，系统会自动帮你填好并测试。</p>
+      </div>
+      <div class="mini-card">
+        <h3>🤖 本机 AI CLI（免填 Key）</h3>
+        <p>如果你电脑装过 Codex 或 Antigravity（<code class="inline">agy</code>），可以在「本机算力」区块点一下自动检测连接。</p>
+      </div>
+      <div class="mini-card">
+        <h3>📄 切题 / 拆教辅引擎</h3>
+        <p>可填 MinerU Cloud Token 或连接本地 MinerU 服务；如果只用视觉大模型（OpenAI 兼容 / Gemini）也能直接切题和拆教辅。</p>
+      </div>
+    </div>
+
+    <div class="callout callout-green">
+      <b>小技巧：</b>页面上配完记得点右上角的 <b>「保存配置」</b>，平时还可以开启 <b>「每周自动汇总触发规则」</b>（默认每周五 20:00 自动把本周收集的图片先切好题框）。如果只想先看看效果不花算力，可以在「周集切题」页点一下 <b>「加载演示样例」</b>。
+    </div>
+  </section>
+
+  <!-- 第3步：日常 6 步完整操作 -->
+  <section id="workflow" class="section">
+    <div class="sec-head">
+      <div class="sec-num">3</div>
+      <h2>日常使用 6 步走（对照页面左手边 5 个菜单）</h2>
+    </div>
+
+    <div class="steps">
+      <div class="step-item">
+        <div class="step-badge">1</div>
+        <div>
+          <span class="step-where">菜单：周集切题</span>
+          <h3>建好「班级」和「本周收集周期」</h3>
+          <p>第一次用先点右上角 <b>「新建班级」</b>（填比如“初三1班”、“化学”），会自动建好本周收集周期。之后每周只需点 <b>「新建周集」</b>。</p>
+        </div>
+      </div>
+
+      <div class="step-item">
+        <div class="step-badge">2</div>
+        <div>
+          <span class="step-where">菜单：周集切题 / 三端H5</span>
+          <h3>生成二维码，让家长 / 学生手机拍照上传</h3>
+          <p>点击顶部 <b>「三端 H5 扫码采集码」</b>，把二维码发到班级群或家长手机上（需同一 Wi-Fi）。手机打开后无需注册登录：</p>
+          <ul class="clean">
+            <li>选身份（家长 / 学生 / 老师）和学生名字；</li>
+            <li><b>拍整页卷子</b>：选“整页作业/试卷（后续到点只切题再手动选错）”；</li>
+            <li><b>直接拍单道错题</b>：如果只拍了某一道错题，勾选“我拍的就是单道错题”，省去再框选一步。</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="step-item">
+        <div class="step-badge">3</div>
+        <div>
+          <span class="step-where">菜单：周集切题 → ② 只切题·选错题</span>
+          <h3>把每道题框出来，手动点一下勾选错题</h3>
+          <p>点顶部 <b>「立即汇总切题」</b>，系统会把卷子上的题一道道用虚线框标出来。</p>
+          <ul class="clean">
+            <li>点右侧切出来的题目卡片（或点图上的框），把真正做错的题勾成 <b>「已选错题」</b>；</li>
+            <li>如果某个框漏切了，直接用鼠标在左边原图上拖出一个框就会自动补上；</li>
+            <li>选好后点右下角大按钮：<b>「把已选 X 题送去结构化 + 分析错因」</b>。</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="step-item">
+        <div class="step-badge">4</div>
+        <div>
+          <span class="step-where">菜单：周集切题 → ③ 结构化 &amp; 错因分析</span>
+          <h3>核对题干、手写痕迹和错因诊断，一键送去排版</h3>
+          <p>在这里可以看到 AI 识别出的打印体题干、公式、知识点、学生手写错选内容、错因标签（如“概念不清”“计算失误”）和讲评提示。不满意可以改字、重新评判。确认后点顶部 <b>「匹配教辅题目并组合排版 →」</b>。</p>
+        </div>
+      </div>
+
+      <div class="step-item">
+        <div class="step-badge">5</div>
+        <div>
+          <span class="step-where">菜单：教辅拆题</span>
+          <h3>提前把自己的教辅 PDF 拆成题库（越用越准）</h3>
+          <p>点右上角 <b>「上传教辅 PDF」</b>，输入页码（比如 <code class="inline">1-5,8</code>）或点 <b>「全书拆题」</b>。拆好的题目会自动建立极速搜索索引，以后搜关键词秒出题，系统组卷时也会优先从你自己的教辅里挑同类变式题。</p>
+        </div>
+      </div>
+
+      <div class="step-item">
+        <div class="step-badge">6</div>
+        <div>
+          <span class="step-where">菜单：搜题排版</span>
+          <h3>调整配题，一键导出打印讲义与分析报告</h3>
+          <p>进入讲义页面，每道错题旁边都配好了 1 道举一反三题。如果觉得配的题不合适，可以点：</p>
+          <ul class="clean">
+            <li><b>「换一个候选」</b> 或 <b>「教辅搜题替换」</b>：从教辅题库另挑一题；</li>
+            <li><b>「AI 变式」</b>：让 AI 按错题痛点现出一道新变式题（所有生成历史都会保存）；</li>
+            <li><b>「原题重练」</b>：直接保留原错题让学生重做。</li>
+          </ul>
+          <p style="margin-top:8px;">调好顺序后，顶部直接导出你需要的成品：</p>
+          <ul class="clean">
+            <li><b>学生上课版 HTML / 教师讲解版 HTML</b>：打开后点「打印 / 导出 PDF」直接发 A4 纸质讲义；</li>
+            <li><b>导出 .gddoc.md</b>：导入配套讲义排版编辑器继续精修；</li>
+            <li><b>错题分析报告（含图谱）</b>：带知识点/错因统计图表的学情总结；</li>
+            <li><b>排版的出题报告（命题者说）</b>：按六模块深度拆解每道题怎么出、学生容易踩什么坑。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 第4步：题卡导出与历史记录 -->
+  <section id="qcard" class="section">
+    <div class="sec-head">
+      <div class="sec-num">4</div>
+      <h2>把错题、教辅题和举一反三转成标准题卡（.qcards / .json）</h2>
+    </div>
+    <p class="lead">在 <b>「周集切题（错题卡）」「教辅拆题」「搜题排版」</b> 这三个地方，都加入了 <b>「转题卡」 / 「导出题卡 (.qcards / .json)」</b> 按钮，用于对接题库 Agent：</p>
+
+    <div class="grid-2">
+      <div class="mini-card">
+        <h3>🎯 自动匹配知识点 + 纯净解题解析</h3>
+        <p>转出的题卡会自动把「学生错因」剔除出去，只保留题干、选项、标准答案与纯解题思路，并按 24 门标准课程白名单自动匹配课程知识点树。如果原题没有标准答案和纯解析，点一下弹窗里的紫色按钮 <b>「AI 生成答案与解析并存历史」</b> 就能一键补全。</p>
+      </div>
+      <div class="mini-card">
+        <h3>🗂️ 转换结果自动存历史，不用每次重转</h3>
+        <p>转换完成或 AI 生成答案解析后，系统会自动把完整的 <code class="inline">.qcards</code> 和 <code class="inline">.json</code> 存入历史记录。下次再打开同一份题卡弹窗，会直接秒开上次的成品；右侧历史列表随时可以回看或一键下载 <code class="inline">.qcards</code>、<code class="inline">.json</code> 或含配图的 <code class="inline">.zip</code> 压缩包。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 第5步：WorkBuddy 接入 -->
+  <section id="workbuddy" class="section">
+    <div class="sec-head">
+      <div class="sec-num">5</div>
+      <h2>让 WorkBuddy 直接调用你处理好的数据</h2>
+    </div>
+    <p class="lead">不想自己一页页翻网页时，可以让 <b>WorkBuddy</b> 直接读取你的错题、教辅题库、讲义和题卡。</p>
+
+    <div class="callout callout-blue">
+      <b>怎么一键连上？</b> 打开工作台左侧 <b>「引擎定时」</b> → 滑到最下面 <b>「MCP 数据服务链接」</b> 卡片：
+      <br />• 想让 WorkBuddy <b>即使网页没开也能读数据</b>：点 <b>「切换 WorkBuddy 为 stdio 直连」</b>；
+      <br />• 想通过本地网址连接：点 <b>「一键以 HTTP 链接接入 WorkBuddy」</b>（链接为 <code class="inline">http://127.0.0.1:8770/mcp</code>）。
+      <br />点完后重启或刷新一下 WorkBuddy 即可生效。
+    </div>
+
+    <p style="font-size:14px;font-weight:700;margin-bottom:6px;">连上后，你可以直接对 WorkBuddy 这么说：</p>
+    <ul class="clean">
+      <li>“帮我看看错题工作台里现在一共有多少错题、教辅和讲义？”</li>
+      <li>“把最近一次收集的错题和 AI 分析的错因列出来给我看，顺便把第 1 题的原图发给我。”</li>
+      <li>“帮我在教辅题库里搜 5 道关于‘凸透镜成像’或‘质量守恒定律’的题目。”</li>
+      <li>“把第 3 号讲义整理成给家长看的 Markdown 讲评稿，或者转成 .qcards 题卡文件保存到桌面。”</li>
+    </ul>
+  </section>
+
+  <!-- 常见问题 -->
+  <section id="faq" class="section">
+    <div class="sec-head">
+      <div class="sec-num">?</div>
+      <h2>小白常见问题（FAQ）</h2>
+    </div>
+
+    <details open>
+      <summary>1. 我在手机上扫二维码打不开上传页面怎么办？</summary>
+      <p>首先确认手机和电脑连的是<b>同一个 Wi-Fi</b>（手机不要开 4G/5G 流量，也不要连访客隔离 Wi-Fi）。其次，Mac 弹窗提示「允许 Python / 应用查找本地网络设备」时请点「允许」；Windows 弹出防火墙提示时请勾选允许「专用网络」。</p>
+    </details>
+
+    <details>
+      <summary>2. 电脑提示 8770 端口被占用了怎么办？</summary>
+      <p>换一个端口号启动即可，比如改成 <code class="inline">8771</code>：Mac 在终端命令前面加上 <code class="inline">WQH_PORT=8771</code>，Windows 在 PowerShell 里先运行 <code class="inline">$env:WQH_PORT="8771"</code> 再启动。</p>
+    </details>
+
+    <details>
+      <summary>3. 我存进去的错题、教辅和设置在哪里？怎么备份到另一台电脑？</summary>
+      <p>所有数据都在本地文件夹的 <code class="inline">data/</code> 目录里（里面有 <code class="inline">app.db</code> 数据库、<code class="inline">settings.json</code> 引擎配置和 <code class="inline">files/</code> 原图与 PDF）。如果你是用 <code class="inline">uvx</code> 启动的，目录在 <code class="inline">~/WrongQuestionH5/data/</code>（Windows 为 <code class="inline">%USERPROFILE%\WrongQuestionH5\data\</code>）。换电脑时把整个 <code class="inline">data</code> 文件夹拷过去即可。</p>
+    </details>
+
+    <details>
+      <summary>4. 为什么我的 Mac（Intel 芯片）上不能选本地离线 MinerU？</summary>
+      <p>MinerU 4.3 依赖的底层包（如 <code class="inline">docvortex</code> 和新版 PyTorch）官方目前只支持苹果 M 系列芯片（arm64）和 Windows，不支持老款 Intel Mac。Intel Mac 用户在「引擎定时」里直接配置好 MinerU 云端 Token 或 OpenAI/Gemini 视觉 API 即可正常使用全部功能。</p>
+    </details>
+
+    <details>
+      <summary>5. 导出「搜题排版」的讲义 HTML 后，怎么发给学生打印？</summary>
+      <p>点击「学生上课版 HTML」（不含答案）或「教师讲解版 HTML」（含答案解析），新标签页打开后点顶部蓝色按钮 <b>「打印 / 导出 PDF」</b>，在系统打印弹窗里选择「另存为 PDF」即可直接拿去打印店或发微信群。</p>
+    </details>
+  </section>
+
+  <div class="footer">
+    错题星航工作台（wrong-question-h5 v0.2.0） · 开源仓库：<a href="https://github.com/jasonmuxuan/wrong-question-h5" target="_blank" rel="noreferrer" style="color:var(--brand);text-decoration:none;font-weight:700;">https://github.com/jasonmuxuan/wrong-question-h5</a>
+  </div>
+</main>
+
+<script>
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.getAttribute('data-tab');
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById(id).classList.add('active');
+    });
+  });
+
+  function copyCode(btn) {
+    const pre = btn.parentElement.querySelector('pre');
+    if (!pre) return;
+    navigator.clipboard.writeText(pre.innerText).then(() => {
+      const old = btn.textContent;
+      btn.textContent = '已复制 ✓';
+      setTimeout(() => (btn.textContent = old), 1600);
+    });
+  }
+</script>
+</body>
+</html>
