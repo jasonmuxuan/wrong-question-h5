@@ -1,0 +1,23 @@
+[project]
+name = "wrong-question-h5"
+version = "0.2.0"
+description = "三端错题周集 H5 与举一反三讲义排版工作台"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn>=0.30",
+  "python-multipart>=0.0.9",
+  "pymupdf>=1.24",
+  "pillow>=10.0",
+  "httpx>=0.27",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

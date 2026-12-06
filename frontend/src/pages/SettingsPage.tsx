@@ -1,0 +1,1024 @@
+import { useEffect, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Check, CheckCircle2, Clock, Copy, Cpu, Link2, Plug, RefreshCw, Save, Sparkles, Terminal, Wifi, Zap } from 'lucide-react';
+import { apiGet, apiPost, apiPut, toast } from '../api/client';
+import { AutoTextarea } from '../components/AutoTextarea';
+import type { EngineInfo } from '../api/types';
+
+interface LocalDiscovery {
+  codex_cli: {
+    installed: boolean;
+    binary: string;
+    version: string;
+    logged_in: boolean;
+    detected_model: string;
+    detected_effort: string;
+    suggested_models: string[];
+  };
+  antigravity_cli: {
+    installed: boolean;
+    binary: string;
+    logged_in: boolean;
+    detected_model: string;
+    available_models: Array<{ id: string; label: string }>;
+  };
+}
+
+interface SettingsData {
+  default_cut_engine: string;
+  default_parse_engine: string;
+  match_threshold: number;
+  weekly_schedule: {
+    enabled: boolean;
+    weekday: number;
+    time: string;
+    auto_cut: boolean;
+  };
+  engines: {
+    codex_cli?: { command: string; model: string; reasoning_effort: string };
+    antigravity_cli?: { command: string; model: string; effort: string };
+    mineru_cloud: { api_token_set?: boolean; api_token_masked?: string; base_url: string; model_version: string };
+    mineru_local: { base_url: string; backend: string };
+    gemini_api: { api_key_set?: boolean; api_key_masked?: string; model: string; base_url: string };
+    openai_compat: { api_key_set?: boolean; api_key_masked?: string; model: string; base_url: string };
+  };
+}
+
+interface McpInfo {
+  http_url: string;
+  lan_mcp_urls: string[];
+  data_dir: string;
+  tools: Array<{ name: string; description: string }>;
+  workbuddy: {
+    detected: boolean;
+    config_path: string;
+    connected: boolean;
+    mode: 'streamableHttp' | 'stdio' | null;
+  };
+  snippets: {
+    streamableHttp: string;
+    stdio: string;
+  };
+}
+
+const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+export function SettingsPage() {
+  const qc = useQueryClient();
+  const settingsQ = useQuery<SettingsData>({ queryKey: ['settings'], queryFn: () => apiGet('/api/settings') });
+  const enginesQ = useQuery<EngineInfo[]>({ queryKey: ['engines'], queryFn: () => apiGet('/api/engines') });
+  const discoveryQ = useQuery<LocalDiscovery>({
+    queryKey: ['local-discovery'],
+    queryFn: () => apiGet('/api/engines/local-discovery'),
+  });
+  const mcpQ = useQuery<McpInfo>({
+    queryKey: ['mcp-info'],
+    queryFn: () => apiGet('/api/mcp/info'),
+  });
+
+  const [mcpTab, setMcpTab] = useState<'streamableHttp' | 'stdio'>('streamableHttp');
+  const [mcpCopied, setMcpCopied] = useState<string>('');
+  const [mcpInstalling, setMcpInstalling] = useState<string>('');
+
+  const [form, setForm] = useState<SettingsData | null>(null);
+  const [mineruToken, setMineruToken] = useState('');
+  const [geminiKey, setGeminiKey] = useState('');
+  const [openaiKey, setOpenaiKey] = useState('');
+  const [testingName, setTestingName] = useState<string>('');
+  const [discovering, setDiscovering] = useState(false);
+  const [rawSnippet, setRawSnippet] = useState('');
+  const [setDefaultOnQuick, setSetDefaultOnQuick] = useState(true);
+  const [quickBusy, setQuickBusy] = useState(false);
+  const [quickResult, setQuickResult] = useState<{
+    detected: { engine: string; base_url: string; model: string; key_masked: string };
+    models: string[];
+    test?: { ok: boolean; message: string } | null;
+  } | null>(null);
+  const [openaiModels, setOpenaiModels] = useState<string[]>([]);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [testResult, setTestResult] = useState<Record<string, { ok: boolean; message: string }>>({});
+
+  useEffect(() => {
+    if (settingsQ.data) setForm(settingsQ.data);
+  }, [settingsQ.data]);
+
+  const handleSave = async () => {
+    if (!form) return;
+    await apiPut('/api/settings', {
+      default_cut_engine: form.default_cut_engine,
+      default_parse_engine: form.default_parse_engine,
+      match_threshold: Number(form.match_threshold),
+      weekly_schedule: form.weekly_schedule,
+      engines: {
+        codex_cli: form.engines.codex_cli,
+        antigravity_cli: form.engines.antigravity_cli,
+        mineru_cloud: {
+          base_url: form.engines.mineru_cloud.base_url,
+          model_version: form.engines.mineru_cloud.model_version,
+          ...(mineruToken ? { api_token: mineruToken } : {}),
+        },
+        mineru_local: form.engines.mineru_local,
+        gemini_api: {
+          base_url: form.engines.gemini_api.base_url,
+          model: form.engines.gemini_api.model,
+          ...(geminiKey ? { api_key: geminiKey } : {}),
+        },
+        openai_compat: {
+          base_url: form.engines.openai_compat.base_url,
+          model: form.engines.openai_compat.model,
+          ...(openaiKey ? { api_key: openaiKey } : {}),
+        },
+      },
+    });
+    setMineruToken('');
+    setGeminiKey('');
+    setOpenaiKey('');
+    toast('引擎与定时规则已保存');
+    qc.invalidateQueries({ queryKey: ['settings'] });
+    qc.invalidateQueries({ queryKey: ['engines'] });
+  };
+
+  const handleAutoConnectLocal = async (setDefault?: 'codex_cli' | 'antigravity_cli') => {
+    setDiscovering(true);
+    try {
+      const res = await apiPost<{ settings: SettingsData; discovery: LocalDiscovery }>(
+        '/api/engines/local-autoconnect',
+        {
+          refresh: true,
+          codex_model: form?.engines.codex_cli?.model || undefined,
+          codex_effort: form?.engines.codex_cli?.reasoning_effort || undefined,
+          antigravity_model: form?.engines.antigravity_cli?.model || undefined,
+          antigravity_effort: form?.engines.antigravity_cli?.effort || undefined,
+          ...(setDefault ? { set_default: setDefault } : {}),
+        },
+      );
+      setForm(res.settings);
+      qc.setQueryData(['local-discovery'], res.discovery);
+      qc.invalidateQueries({ queryKey: ['settings'] });
+      qc.invalidateQueries({ queryKey: ['engines'] });
+      toast(
+        setDefault
+          ? `已读取本机算力并设为默认（${setDefault === 'codex_cli' ? '本地 Codex' : '本地 Antigravity'}）`
+          : '已自动读取本机 Codex 与 Antigravity 模型配置并连接',
+      );
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const runTest = async (name: string) => {
+    setTestingName(name);
+    try {
+      const res = await apiPost<{ ok: boolean; message: string }>(`/api/engines/${name}/test`);
+      setTestResult((prev) => ({ ...prev, [name]: res }));
+      qc.invalidateQueries({ queryKey: ['telemetry-summary'] });
+    } finally {
+      setTestingName('');
+    }
+  };
+
+  const handleSetCutEngine = async (engineName: string, label: string) => {
+    await apiPut('/api/settings', { default_cut_engine: engineName });
+    setForm((prev) => (prev ? { ...prev, default_cut_engine: engineName } : prev));
+    qc.invalidateQueries({ queryKey: ['settings'] });
+    qc.invalidateQueries({ queryKey: ['engines'] });
+    toast(`已将 ${label} 设为默认切题/拆教辅引擎（0 Token）`);
+  };
+
+  const handleQuickParse = async () => {
+    if (!rawSnippet.trim()) return;
+    setQuickBusy(true);
+    try {
+      const res = await apiPost<{
+        detected: { engine: string; base_url: string; model: string; key_masked: string };
+        models: string[];
+        test?: { ok: boolean; message: string } | null;
+        settings: SettingsData;
+      }>('/api/engines/quick-parse', {
+        raw_text: rawSnippet,
+        save: true,
+        test: true,
+        set_default: setDefaultOnQuick,
+      });
+      setForm(res.settings);
+      setQuickResult(res);
+      if (res.models.length > 0) setOpenaiModels(res.models);
+      if (res.test) setTestResult((prev) => ({ ...prev, [res.detected.engine]: res.test! }));
+      setRawSnippet('');
+      qc.invalidateQueries({ queryKey: ['settings'] });
+      qc.invalidateQueries({ queryKey: ['engines'] });
+      qc.invalidateQueries({ queryKey: ['telemetry-summary'] });
+      toast(`已识别 ${res.detected.engine} 并接入（模型：${res.detected.model || '默认'}）`);
+    } finally {
+      setQuickBusy(false);
+    }
+  };
+
+  const handleFetchOpenAIModels = async () => {
+    if (!form) return;
+    setFetchingModels(true);
+    try {
+      const res = await apiPost<{ models: string[]; recommended: string }>('/api/engines/openai_compat/models', {
+        base_url: form.engines.openai_compat.base_url,
+        ...(openaiKey ? { api_key: openaiKey } : {}),
+      });
+      setOpenaiModels(res.models);
+      if (!form.engines.openai_compat.model && res.recommended) {
+        setForm({
+          ...form,
+          engines: { ...form.engines, openai_compat: { ...form.engines.openai_compat, model: res.recommended } },
+        });
+      }
+      toast(`已拉取到 ${res.models.length} 个可用模型`);
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
+  const handleCopyMcp = async (label: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setMcpCopied(label);
+      toast(`已复制 ${label}`);
+      setTimeout(() => setMcpCopied((cur) => (cur === label ? '' : cur)), 2000);
+    } catch {
+      toast('复制失败，请手动选中复制', 'err');
+    }
+  };
+
+  const handleInstallWorkBuddy = async (mode: 'streamableHttp' | 'stdio') => {
+    setMcpInstalling(mode);
+    try {
+      const res = await apiPost<McpInfo>('/api/mcp/workbuddy-install', { mode });
+      qc.setQueryData(['mcp-info'], res);
+      setMcpTab(mode);
+      toast(
+        mode === 'streamableHttp'
+          ? '已将 HTTP MCP 链接写入 WorkBuddy 配置（重启或刷新 WorkBuddy 生效）'
+          : '已将 stdio 本地直连配置写入 WorkBuddy（重启或刷新 WorkBuddy 生效）',
+      );
+    } finally {
+      setMcpInstalling('');
+    }
+  };
+
+  if (!form) return <div className="p-6 text-xs text-ink-muted">正在加载配置…</div>;
+
+  return (
+    <div className="space-y-4 max-w-3xl">
+      <div className="card p-4 flex items-center justify-between">
+        <div className="flex items-center gap-3">
+          <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-violet-500 via-indigo-500 to-cyan-500 flex items-center justify-center shadow-neon-violet shrink-0">
+            <Cpu className="w-6 h-6 text-white" />
+          </div>
+          <div>
+            <h1 className="text-lg font-extrabold flex items-center gap-2">
+              算力引擎与定时汇总设置
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-violet-100 text-violet-800">
+                LOCAL + CLOUD
+              </span>
+            </h1>
+            <p className="text-xs text-ink-muted mt-0.5">
+              自动接入本机 Codex / Antigravity 算力，或配置 MinerU / 第三方视觉 API
+            </p>
+          </div>
+        </div>
+        <button onClick={handleSave} className="btn btn-primary text-xs">
+          <Save className="w-4 h-4" /> 保存配置
+        </button>
+      </div>
+
+      {/* 一键粘贴识别接入（支持复制整段 Key / URL / curl 自动解析） */}
+      <div className="card-neon p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-sm font-extrabold flex items-center gap-1.5 text-white">
+              <Zap className="w-4 h-4 text-cyan-300" /> 一键粘贴接入模型 API（自动识别 Key · 地址 · 模型）
+            </div>
+            <div className="text-[11px] text-cyan-100/80 mt-0.5">
+              直接把中转站/官方给的整段文字粘进来（含 sk-...、https://api.../v1、AIza... 或 curl 命令），不用逐格手填
+            </div>
+          </div>
+          <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={setDefaultOnQuick}
+              onChange={(e) => setSetDefaultOnQuick(e.target.checked)}
+              className="rounded"
+            />
+            接入后设为默认算力
+          </label>
+        </div>
+
+        <AutoTextarea
+          value={rawSnippet}
+          onChange={(e) => setRawSnippet(e.target.value)}
+          minRows={2}
+          placeholder={`直接粘贴整段内容，例如：\nsk-xxxxxx   https://api.hao.ai/v1   gpt-6.1-sol`}
+          className="w-full rounded-2xl bg-white/10 border-2 border-cyan-400/35 text-white placeholder:text-slate-300/70 px-3.5 py-2.5 text-xs outline-none focus:border-cyan-300"
+        />
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-[11px] text-cyan-100/75">
+            {quickResult
+              ? `已识别：${quickResult.detected.engine} ｜ ${quickResult.detected.base_url} ｜ Key: ${quickResult.detected.key_masked}${
+                  quickResult.models.length ? ` ｜ 拉取到 ${quickResult.models.length} 个模型` : ''
+                }`
+              : '支持 OpenAI/GPT 中转（如 HaoAI）、Gemini、MinerU 自动分流'}
+          </div>
+          <button
+            onClick={handleQuickParse}
+            disabled={quickBusy || !rawSnippet.trim()}
+            className="btn bg-gradient-to-r from-cyan-500 to-blue-500 text-white text-xs py-2 px-4 shadow-neon-blue"
+          >
+            <Sparkles className="w-3.5 h-3.5" /> {quickBusy ? '正在解析并测试…' : '一键识别并接入'}
+          </button>
+        </div>
+        {quickResult?.test && <TestBadge res={quickResult.test} />}
+      </div>
+
+      {/* 默认引擎与定时汇总 */}
+      <div className="card p-4 space-y-3">
+        <div className="text-sm font-bold flex items-center gap-1.5">
+          <Clock className="w-4 h-4 text-brand" /> 每周自动汇总触发规则
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <label className="flex items-center gap-2 text-xs font-semibold">
+            <input
+              type="checkbox"
+              checked={form.weekly_schedule.enabled}
+              onChange={(e) =>
+                setForm({ ...form, weekly_schedule: { ...form.weekly_schedule, enabled: e.target.checked } })
+              }
+            />
+            开启每周定时自动切题
+          </label>
+          <select
+            value={form.weekly_schedule.weekday}
+            onChange={(e) =>
+              setForm({ ...form, weekly_schedule: { ...form.weekly_schedule, weekday: Number(e.target.value) } })
+            }
+            className="input text-xs"
+          >
+            {WEEKDAYS.map((w, idx) => (
+              <option key={w} value={idx}>
+                每{w}
+              </option>
+            ))}
+          </select>
+          <input
+            type="time"
+            value={form.weekly_schedule.time}
+            onChange={(e) =>
+              setForm({ ...form, weekly_schedule: { ...form.weekly_schedule, time: e.target.value } })
+            }
+            className="input text-xs"
+          />
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-border-light">
+          <div>
+            <label className="text-xs font-bold text-ink-secondary">默认「只切题」引擎</label>
+            <select
+              value={form.default_cut_engine}
+              onChange={(e) => setForm({ ...form, default_cut_engine: e.target.value })}
+              className="input mt-1 text-xs"
+            >
+              {enginesQ.data?.map((e) => (
+                <option key={e.name} value={e.name}>
+                  {e.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="text-xs font-bold text-ink-secondary">默认「错题结构化 / 教辅拆题」引擎</label>
+            <select
+              value={form.default_parse_engine}
+              onChange={(e) => setForm({ ...form, default_parse_engine: e.target.value })}
+              className="input mt-1 text-xs"
+            >
+              {enginesQ.data?.map((e) => (
+                <option key={e.name} value={e.name}>
+                  {e.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      {/* 本机算力自动读取：Codex & Antigravity */}
+      <div className="card p-4 border-brand/30 bg-blue-soft/20 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-sm font-bold flex items-center gap-1.5 text-ink-primary">
+              <Terminal className="w-4 h-4 text-brand" /> 本机算力自动读取与连接（免填 API Key）
+            </div>
+            <div className="text-[11px] text-ink-muted mt-0.5">
+              自动读取本机已登录的 Codex CLI 与 Antigravity CLI (`agy`) 算力与模型列表
+            </div>
+          </div>
+          <button
+            onClick={() => handleAutoConnectLocal()}
+            disabled={discovering}
+            className="btn btn-primary text-xs py-1.5 px-3"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${discovering ? 'animate-spin' : ''}`} />
+            {discovering ? '正在读取本机模型…' : '自动读取并连接'}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {/* 本地 Codex CLI */}
+          <div className="rounded-xl border border-border-light bg-white p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-bold text-xs text-ink-primary">本地 Codex CLI</div>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                  discoveryQ.data?.codex_cli.installed && discoveryQ.data?.codex_cli.logged_in
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : 'bg-amber-50 text-amber-700'
+                }`}
+              >
+                {discoveryQ.isLoading
+                  ? '正在检测…'
+                  : discoveryQ.isError
+                  ? '后端未更新或接口不可达（请重启服务）'
+                  : discoveryQ.data?.codex_cli.installed
+                  ? discoveryQ.data.codex_cli.logged_in
+                    ? `已就绪 ${discoveryQ.data.codex_cli.version}`
+                    : '已安装 · 未登录'
+                  : '未检测到 codex'}
+              </span>
+            </div>
+            {discoveryQ.data?.codex_cli.binary && (
+              <div className="text-[11px] text-ink-muted truncate">路径：{discoveryQ.data.codex_cli.binary}</div>
+            )}
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={form.engines.codex_cli?.model ?? ''}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    engines: {
+                      ...form.engines,
+                      codex_cli: {
+                        command: form.engines.codex_cli?.command || 'codex',
+                        reasoning_effort: form.engines.codex_cli?.reasoning_effort || 'medium',
+                        model: e.target.value,
+                      },
+                    },
+                  })
+                }
+                className="input text-xs"
+              >
+                <option value="">
+                  跟随本机默认 ({discoveryQ.data?.codex_cli.detected_model || 'auto'})
+                </option>
+                {(discoveryQ.data?.codex_cli.suggested_models || []).map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={form.engines.codex_cli?.reasoning_effort || 'medium'}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    engines: {
+                      ...form.engines,
+                      codex_cli: {
+                        command: form.engines.codex_cli?.command || 'codex',
+                        model: form.engines.codex_cli?.model || '',
+                        reasoning_effort: e.target.value,
+                      },
+                    },
+                  })
+                }
+                className="input text-xs"
+              >
+                <option value="low">推理：low</option>
+                <option value="medium">推理：medium</option>
+                <option value="high">推理：high</option>
+              </select>
+            </div>
+            <div className="flex gap-2">
+              <button
+                onClick={() => handleAutoConnectLocal('codex_cli')}
+                className="btn btn-soft text-xs py-1 px-2.5 flex-1"
+              >
+                设为默认算力
+              </button>
+              <button
+                onClick={() => runTest('codex_cli')}
+                disabled={testingName === 'codex_cli'}
+                className="btn btn-outline text-xs py-1 px-2.5"
+              >
+                <Wifi className="w-3.5 h-3.5" /> {testingName === 'codex_cli' ? '测试中…' : '测试连通'}
+              </button>
+            </div>
+            {testResult.codex_cli && <TestBadge res={testResult.codex_cli} />}
+          </div>
+
+          {/* 本地 Antigravity CLI */}
+          <div className="rounded-xl border border-border-light bg-white p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-bold text-xs text-ink-primary">本地 Antigravity CLI (`agy`)</div>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                  discoveryQ.data?.antigravity_cli.installed
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : 'bg-amber-50 text-amber-700'
+                }`}
+              >
+                {discoveryQ.isLoading
+                  ? '正在检测…'
+                  : discoveryQ.isError
+                  ? '后端未更新或接口不可达（请重启服务）'
+                  : discoveryQ.data?.antigravity_cli.installed
+                  ? `已发现 ${discoveryQ.data.antigravity_cli.available_models.length} 个模型`
+                  : '未检测到 agy'}
+              </span>
+            </div>
+            {discoveryQ.data?.antigravity_cli.binary && (
+              <div className="text-[11px] text-ink-muted truncate">路径：{discoveryQ.data.antigravity_cli.binary}</div>
+            )}
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={form.engines.antigravity_cli?.model || ''}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    engines: {
+                      ...form.engines,
+                      antigravity_cli: {
+                        command: form.engines.antigravity_cli?.command || 'agy',
+                        effort: form.engines.antigravity_cli?.effort || 'medium',
+                        model: e.target.value,
+                      },
+                    },
+                  })
+                }
+                className="input text-xs"
+              >
+                {(discoveryQ.data?.antigravity_cli.available_models || []).length > 0 ? (
+                  discoveryQ.data!.antigravity_cli.available_models.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))
+                ) : (
+                  <option value={form.engines.antigravity_cli?.model || 'gemini-4-neon-medium'}>
+                    {form.engines.antigravity_cli?.model || 'gemini-4-neon-medium'}
+                  </option>
+                )}
+              </select>
+              <select
+                value={form.engines.antigravity_cli?.effort || 'medium'}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    engines: {
+                      ...form.engines,
+                      antigravity_cli: {
+                        command: form.engines.antigravity_cli?.command || 'agy',
+                        model: form.engines.antigravity_cli?.model || 'gemini-4-neon-medium',
+                        effort: e.target.value,
+                      },
+                    },
+                  })
+                }
+                className="input text-xs"
+              >
+                <option value="low">思考：low</option>
+                <option value="medium">思考：medium</option>
+                <option value="high">思考：high</option>
+              </select>
+            </div>
+            <div className="flex gap-2">
+              <button
+                onClick={() => handleAutoConnectLocal('antigravity_cli')}
+                className="btn btn-soft text-xs py-1 px-2.5 flex-1"
+              >
+                设为默认算力
+              </button>
+              <button
+                onClick={() => runTest('antigravity_cli')}
+                disabled={testingName === 'antigravity_cli'}
+                className="btn btn-outline text-xs py-1 px-2.5"
+              >
+                <Wifi className="w-3.5 h-3.5" /> {testingName === 'antigravity_cli' ? '测试中…' : '测试连通'}
+              </button>
+            </div>
+            {testResult.antigravity_cli && <TestBadge res={testResult.antigravity_cli} />}
+          </div>
+        </div>
+      </div>
+
+      {/* Docling 本地开源版面引擎 */}
+      {(() => {
+        const doclingInfo = (enginesQ.data || []).find((e) => e.name === 'docling');
+        const isCutDefault = form.default_cut_engine === 'docling';
+        return (
+          <div className="card p-5 space-y-3 border-emerald-200/80 bg-gradient-to-br from-emerald-50/60 via-white to-cyan-50/40">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-emerald-600" />
+                  Docling 本地开源 PDF/版面引擎（0 Token 切题 & 拆教辅）
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  本机直接运行版面识别与 RapidOCR：适合扫描版教辅批量拆题、配图坐标定位与自动切题框（完全不消耗大模型 Token）；数学复杂分式与手写错因诊断建议保留右侧云端 VLM。
+                </p>
+              </div>
+              <span
+                className={`tag ${
+                  doclingInfo?.configured ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'
+                }`}
+              >
+                {doclingInfo?.configured ? `已就绪 · ${doclingInfo.model || 'docling'}` : doclingInfo?.note || '未安装'}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => handleSetCutEngine('docling', 'Docling')}
+                className={`btn text-xs py-1.5 px-3 ${isCutDefault ? 'btn-primary' : 'btn-soft'}`}
+              >
+                {isCutDefault ? '当前已是默认切题/拆教辅引擎' : '设为默认切题/拆教辅（0 Token）'}
+              </button>
+              <button
+                onClick={() => runTest('docling')}
+                disabled={testingName === 'docling'}
+                className="btn btn-outline text-xs py-1.5 px-3"
+              >
+                <Wifi className="w-3.5 h-3.5" /> {testingName === 'docling' ? '检测中…' : '测试连通'}
+              </button>
+            </div>
+            {testResult.docling && <TestBadge res={testResult.docling} />}
+          </div>
+        );
+      })()}
+
+      {/* MinerU Cloud */}
+      <div className="card p-4 space-y-2.5">
+        <div className="flex items-center justify-between">
+          <div className="text-sm font-bold">MinerU 云端 API (v4)</div>
+          <button onClick={() => runTest('mineru_cloud')} className="btn btn-soft text-xs py-1 px-2.5">
+            <Wifi className="w-3.5 h-3.5" /> 测试连通
+          </button>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <input
+            type="password"
+            value={mineruToken}
+            onChange={(e) => setMineruToken(e.target.value)}
+            placeholder={form.engines.mineru_cloud.api_token_set ? `已配置 (${form.engines.mineru_cloud.api_token_masked})` : '输入 MinerU Bearer Token'}
+            className="input text-xs"
+          />
+          <select
+            value={form.engines.mineru_cloud.model_version}
+            onChange={(e) =>
+              setForm({
+                ...form,
+                engines: { ...form.engines, mineru_cloud: { ...form.engines.mineru_cloud, model_version: e.target.value } },
+              })
+            }
+            className="input text-xs"
+          >
+            <option value="vlm">model_version: vlm（多模态高精度）</option>
+            <option value="pipeline">model_version: pipeline</option>
+          </select>
+        </div>
+        {testResult.mineru_cloud && <TestBadge res={testResult.mineru_cloud} />}
+      </div>
+
+      {/* MinerU Local */}
+      {(() => {
+        const mineruInfo = (enginesQ.data || []).find((e) => e.name === 'mineru_local');
+        const isCutDefault = form.default_cut_engine === 'mineru_local';
+        return (
+          <div className="card p-5 space-y-3 border-indigo-200/80 bg-gradient-to-br from-indigo-50/50 via-white to-sky-50/40">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-indigo-600" />
+                  MinerU 4.3 本地开源引擎（公式 LaTeX + Apple GPU + 0 Token）
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  已直连内置 MinerU 4.3 SDK：开箱默认 `basic`（内置 858MB 小模型极速版，离线免下载、0 Token、约 3~5s/页，支持数学分式/根式转 LaTeX）；若本机已下载 1.2B VLM 可切换 `standard`。填写外部 `mineru-api` 地址时优先走远程服务。
+                </p>
+              </div>
+              <span
+                className={`tag ${
+                  mineruInfo?.configured ? 'bg-indigo-50 text-indigo-700' : 'bg-slate-100 text-slate-500'
+                }`}
+              >
+                {mineruInfo?.configured ? `已就绪 · ${mineruInfo.model || 'mineru-4.3'}` : mineruInfo?.note || '未就绪'}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <input
+                value={form.engines.mineru_local.base_url}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    engines: { ...form.engines, mineru_local: { ...form.engines.mineru_local, base_url: e.target.value } },
+                  })
+                }
+                placeholder="默认直连内置 SDK（或填写 http://外部mineru-api:8000）"
+                className="input text-xs"
+              />
+              <select
+                value={form.engines.mineru_local.backend || 'basic'}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    engines: { ...form.engines, mineru_local: { ...form.engines.mineru_local, backend: e.target.value } },
+                  })
+                }
+                className="input text-xs"
+              >
+                <option value="basic">basic（默认 · 内置极速小模型组 · 离线免下载 · 0 Token）</option>
+                <option value="standard">standard（混合 1.2B VLM · 含手写字母/高精公式 · 需额外模型）</option>
+                <option value="pipeline">pipeline（兼容旧版/远程服务模式）</option>
+              </select>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => handleSetCutEngine('mineru_local', 'MinerU 4.3')}
+                className={`btn text-xs py-1.5 px-3 ${isCutDefault ? 'btn-primary' : 'btn-soft'}`}
+              >
+                {isCutDefault ? '当前已是默认切题/拆教辅引擎' : '设为默认切题/拆教辅（0 Token）'}
+              </button>
+              <button
+                onClick={() => runTest('mineru_local')}
+                disabled={testingName === 'mineru_local'}
+                className="btn btn-outline text-xs py-1.5 px-3"
+              >
+                <Wifi className="w-3.5 h-3.5" /> {testingName === 'mineru_local' ? '检测中…' : '测试连通'}
+              </button>
+            </div>
+            {testResult.mineru_local && <TestBadge res={testResult.mineru_local} />}
+          </div>
+        );
+      })()}
+
+      {/* 第三方 OpenAI 兼容视觉 API */}
+      <div className="card p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-sm font-bold">第三方 OpenAI 兼容视觉 API（GPT / HaoAI / Qwen-VL / 豆包 / 中转）</div>
+          <div className="flex gap-2">
+            <button
+              onClick={handleFetchOpenAIModels}
+              disabled={fetchingModels}
+              className="btn btn-outline text-xs py-1 px-2.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${fetchingModels ? 'animate-spin' : ''}`} />
+              {fetchingModels ? '拉取中…' : '拉取可用模型'}
+            </button>
+            <button onClick={() => runTest('openai_compat')} className="btn btn-soft text-xs py-1 px-2.5">
+              <Wifi className="w-3.5 h-3.5" /> 测试连通
+            </button>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <input
+            value={form.engines.openai_compat.base_url}
+            onChange={(e) =>
+              setForm({
+                ...form,
+                engines: { ...form.engines, openai_compat: { ...form.engines.openai_compat, base_url: e.target.value } },
+              })
+            }
+            placeholder="Base URL（如 https://api.hao.ai/v1）"
+            className="input text-xs"
+          />
+          {openaiModels.length > 0 ? (
+            <select
+              value={form.engines.openai_compat.model}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  engines: { ...form.engines, openai_compat: { ...form.engines.openai_compat, model: e.target.value } },
+                })
+              }
+              className="input text-xs"
+            >
+              {openaiModels.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <input
+              value={form.engines.openai_compat.model}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  engines: { ...form.engines, openai_compat: { ...form.engines.openai_compat, model: e.target.value } },
+                })
+              }
+              placeholder="模型名（如 gpt-6.1-sol / gpt-4o）"
+              className="input text-xs"
+            />
+          )}
+          <input
+            type="password"
+            value={openaiKey}
+            onChange={(e) => setOpenaiKey(e.target.value)}
+            placeholder={form.engines.openai_compat.api_key_set ? `已配置 (${form.engines.openai_compat.api_key_masked})` : '输入 API Key'}
+            className="input text-xs"
+          />
+        </div>
+        {testResult.openai_compat && <TestBadge res={testResult.openai_compat} />}
+      </div>
+
+      {/* Gemini API */}
+      <div className="card p-4 space-y-2.5">
+        <div className="flex items-center justify-between">
+          <div className="text-sm font-bold">Gemini API（视觉直连）</div>
+          <button onClick={() => runTest('gemini_api')} className="btn btn-soft text-xs py-1 px-2.5">
+            <Wifi className="w-3.5 h-3.5" /> 测试连通
+          </button>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <input
+            value={form.engines.gemini_api.base_url}
+            onChange={(e) =>
+              setForm({
+                ...form,
+                engines: { ...form.engines, gemini_api: { ...form.engines.gemini_api, base_url: e.target.value } },
+              })
+            }
+            placeholder="Base URL"
+            className="input text-xs"
+          />
+          <input
+            value={form.engines.gemini_api.model}
+            onChange={(e) =>
+              setForm({
+                ...form,
+                engines: { ...form.engines, gemini_api: { ...form.engines.gemini_api, model: e.target.value } },
+              })
+            }
+            placeholder="模型名"
+            className="input text-xs"
+          />
+          <input
+            type="password"
+            value={geminiKey}
+            onChange={(e) => setGeminiKey(e.target.value)}
+            placeholder={form.engines.gemini_api.api_key_set ? `已配置 (${form.engines.gemini_api.api_key_masked})` : '输入 Gemini API Key'}
+            className="input text-xs"
+          />
+        </div>
+        {testResult.gemini_api && <TestBadge res={testResult.gemini_api} />}
+      </div>
+
+      {/* MCP 数据接入（WorkBuddy / 外部 AI 客户端） */}
+      {mcpQ.data && (
+        <div className="card p-4 space-y-3 border-2 border-indigo-200/80 bg-gradient-to-br from-white via-white to-indigo-50/40">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-extrabold flex items-center gap-1.5 text-slate-900">
+                <Plug className="w-4 h-4 text-indigo-600" /> MCP 数据服务链接（接入 WorkBuddy / AI 客户端）
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800">
+                  {mcpQ.data.tools.length} 个工具已就绪
+                </span>
+              </div>
+              <div className="text-[11px] text-ink-muted mt-0.5">
+                让 WorkBuddy 直接检索你已结构化的错题、教辅题库、讲义内容与原题截图（数据目录：{mcpQ.data.data_dir}）
+              </div>
+            </div>
+            <span
+              className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                mcpQ.data.workbuddy.connected
+                  ? 'bg-indigo-100 text-indigo-800'
+                  : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {mcpQ.data.workbuddy.connected
+                ? `WorkBuddy 已接入（${mcpQ.data.workbuddy.mode === 'streamableHttp' ? 'HTTP 链接' : 'stdio 直连'}）`
+                : 'WorkBuddy 尚未配置'}
+            </span>
+          </div>
+
+          {/* HTTP MCP 链接 */}
+          <div className="rounded-2xl border border-indigo-100 bg-white/90 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold flex items-center gap-1.5 text-slate-800">
+                <Link2 className="w-3.5 h-3.5 text-indigo-600" /> Streamable HTTP MCP 链接
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  onClick={() => handleCopyMcp('MCP 链接', mcpQ.data.http_url)}
+                  className="btn btn-outline text-xs py-1 px-2.5"
+                >
+                  {mcpCopied === 'MCP 链接' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  {mcpCopied === 'MCP 链接' ? '已复制' : '复制链接'}
+                </button>
+                <button
+                  onClick={() => handleInstallWorkBuddy('streamableHttp')}
+                  disabled={mcpInstalling !== ''}
+                  className="btn btn-primary text-xs py-1 px-2.5"
+                >
+                  {mcpInstalling === 'streamableHttp' ? '写入中…' : '一键以 HTTP 链接接入 WorkBuddy'}
+                </button>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="flex-1 min-w-[220px] rounded-xl bg-slate-900 text-cyan-300 px-3 py-2 text-xs font-mono select-all overflow-x-auto">
+                {mcpQ.data.http_url}
+              </code>
+            </div>
+            {mcpQ.data.lan_mcp_urls.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-ink-muted">
+                <span>局域网 MCP 链接：</span>
+                {mcpQ.data.lan_mcp_urls.map((u) => (
+                  <button
+                    key={u}
+                    onClick={() => handleCopyMcp(u, u)}
+                    className="px-2 py-0.5 rounded-lg bg-slate-100 hover:bg-indigo-50 text-slate-700 font-mono transition"
+                    title="点击复制局域网 MCP 链接"
+                  >
+                    {u}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 配置 JSON 与 stdio 离线模式 */}
+          <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => setMcpTab('streamableHttp')}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold transition ${
+                    mcpTab === 'streamableHttp' ? 'bg-indigo-600 text-white' : 'bg-white text-slate-600 border border-slate-200'
+                  }`}
+                >
+                  HTTP 链接配置
+                </button>
+                <button
+                  onClick={() => setMcpTab('stdio')}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold transition ${
+                    mcpTab === 'stdio' ? 'bg-indigo-600 text-white' : 'bg-white text-slate-600 border border-slate-200'
+                  }`}
+                >
+                  stdio 本地直连（免开网页服务）
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  onClick={() => handleCopyMcp('MCP JSON 配置', mcpQ.data.snippets[mcpTab])}
+                  className="btn btn-outline text-xs py-1 px-2.5 bg-white"
+                >
+                  {mcpCopied === 'MCP JSON 配置' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  {mcpCopied === 'MCP JSON 配置' ? '已复制' : '复制配置 JSON'}
+                </button>
+                <button
+                  onClick={() => handleInstallWorkBuddy('stdio')}
+                  disabled={mcpInstalling !== ''}
+                  className="btn btn-soft text-xs py-1 px-2.5"
+                >
+                  {mcpInstalling === 'stdio' ? '写入中…' : '切换 WorkBuddy 为 stdio 直连'}
+                </button>
+              </div>
+            </div>
+            <pre className="rounded-xl bg-slate-900 text-slate-100 p-3 text-[11px] font-mono overflow-x-auto leading-relaxed select-all">
+              {mcpQ.data.snippets[mcpTab]}
+            </pre>
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {mcpQ.data.tools.map((t) => (
+                <span
+                  key={t.name}
+                  title={t.description}
+                  className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-[10.5px] font-mono text-slate-700"
+                >
+                  {t.name}
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TestBadge({ res }: { res: { ok: boolean; message: string } }) {
+  return (
+    <div
+      className={`rounded-xl px-3 py-2 text-xs font-semibold flex items-center gap-1.5 ${
+        res.ok ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-rose-50 text-rose-800 border border-rose-200'
+      }`}
+    >
+      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+      {res.message}
+    </div>
+  );
+}

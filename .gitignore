@@ -1,0 +1,15 @@
+/data/
+/dist/
+/build/
+macos-app/build/
+.venv/
+backend/.venv/
+backend/.pytest_cache/
+frontend/node_modules/
+__pycache__/
+*.pyc
+*.pyo
+*.dmg
+*.zip
+.DS_Store
+Thumbs.db

@@ -1,0 +1,606 @@
+"""系统状态、设置、引擎测试、任务查询、静态文件与一键演示数据。"""
+from __future__ import annotations
+
+import re
+import socket
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import httpx
+import pymupdf
+from fastapi import APIRouter, Body, HTTPException
+from fastapi.responses import FileResponse
+
+from . import db, jobs, matching, pdfutil, telemetry
+from .config import DATA_DIR, FILES_DIR, LAN_ENABLED, PORT, VERSION, load_settings, public_settings, save_settings
+from .engines import ERROR_TAGS, QTYPES, ROLES, SUBJECTS, discover_local_cli_engines, get_engine, list_engines
+
+router = APIRouter(prefix="/api")
+
+
+def lan_ips() -> list[str]:
+    ips = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ips.add(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127."):
+                ips.add(ip)
+    except OSError:
+        pass
+    return sorted(ips)
+
+
+@router.get("/health")
+def health():
+    return {"ok": True, "version": VERSION}
+
+
+@router.get("/system/info")
+def system_info():
+    return {
+        "version": VERSION,
+        "data_dir": str(DATA_DIR),
+        "lan_enabled": LAN_ENABLED,
+        "port": PORT,
+        "lan_urls": [f"http://{ip}:{PORT}" for ip in lan_ips()] if LAN_ENABLED else [],
+    }
+
+
+@router.get("/settings")
+def get_settings():
+    return public_settings()
+
+
+@router.put("/settings")
+def put_settings(body: dict = Body(...)):
+    allowed = {
+        "default_cut_engine",
+        "default_parse_engine",
+        "match_threshold",
+        "concurrency",
+        "render_dpi",
+        "weekly_schedule",
+        "engines",
+    }
+    return public_settings(save_settings({k: v for k, v in body.items() if k in allowed}))
+
+
+@router.get("/engines")
+def engines():
+    return list_engines()
+
+
+@router.get("/engines/local-discovery")
+def local_discovery(refresh: bool = False):
+    s = load_settings()
+    return discover_local_cli_engines(refresh=refresh, conf=s.get("engines") or {})
+
+
+@router.post("/engines/local-autoconnect")
+def local_autoconnect(body: dict = Body(default={})):
+    s = load_settings()
+    info = discover_local_cli_engines(refresh=bool(body.get("refresh", True)), conf=s.get("engines") or {})
+    patch: dict = {"engines": {}}
+
+    c_info = info["codex_cli"]
+    if c_info["installed"]:
+        patch["engines"]["codex_cli"] = {
+            "command": c_info["binary"] or "codex",
+            "model": body.get("codex_model") or (s.get("engines", {}).get("codex_cli", {}).get("model") or c_info["detected_model"]),
+            "reasoning_effort": body.get("codex_effort") or c_info.get("detected_effort") or "medium",
+        }
+
+    a_info = info["antigravity_cli"]
+    if a_info["installed"]:
+        cur_agy = (s.get("engines") or {}).get("antigravity_cli") or {}
+        avail = [m["id"] for m in a_info.get("available_models") or []]
+        picked_agy = body.get("antigravity_model") or cur_agy.get("model") or a_info.get("detected_model") or (avail[0] if avail else "gemini-4-neon-medium")
+        patch["engines"]["antigravity_cli"] = {
+            "command": a_info["binary"] or "agy",
+            "model": picked_agy,
+            "effort": body.get("antigravity_effort") or cur_agy.get("effort") or "medium",
+        }
+
+    set_default = body.get("set_default")
+    if set_default in ("codex_cli", "antigravity_cli"):
+        patch["default_cut_engine"] = set_default
+        patch["default_parse_engine"] = set_default
+
+    saved = public_settings(save_settings(patch))
+    return {"settings": saved, "discovery": info, "engines": list_engines()}
+
+
+@router.post("/engines/{name}/test")
+def test_engine(name: str):
+    t = time.time()
+    try:
+        purpose = "parse" if name in ("gemini_api", "openai_compat") else "cut"
+        eng = get_engine(name, purpose=purpose)
+        with telemetry.track_run("连通测试", eng.name, eng.label, eng.model_display(), total_items=1) as run:
+            msg = eng.test()
+            run.record_usage(eng.last_usage, images=0)
+        return {"ok": True, "message": msg, "latency_ms": int((time.time() - t) * 1000)}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "message": str(e)[:500], "latency_ms": int((time.time() - t) * 1000)}
+
+
+def _fetch_openai_models(base_url: str, api_key: str) -> list[str]:
+    if not base_url or not api_key:
+        return []
+    url = f"{base_url.rstrip('/')}/models"
+    try:
+        r = httpx.get(url, headers={"Authorization": f"Bearer {api_key}"}, timeout=12)
+        if r.status_code != 200:
+            return []
+        data = r.json().get("data") or []
+        return [str(m.get("id")) for m in data if isinstance(m, dict) and m.get("id")]
+    except Exception:
+        return []
+
+
+def _pick_best_model(models: list[str], current: str = "") -> str:
+    if current and current in models:
+        return current
+    preferred = (
+        "gpt-6.1-sol",
+        "gpt-6.2-sol",
+        "gpt-6-sol",
+        "gpt-5.6-sol",
+        "gpt-4o",
+        "gpt-4o-mini",
+        "claude-sonnet-5-5",
+        "qwen-vl-max",
+    )
+    for p in preferred:
+        if p in models:
+            return p
+    for m in models:
+        if not m.startswith("gpt-image") and "embed" not in m and "tts" not in m and "whisper" not in m:
+            return m
+    return models[0] if models else (current or "gpt-4o-mini")
+
+
+def _parse_api_snippet(raw_text: str) -> dict:
+    text = (raw_text or "").strip()
+    urls = [u.rstrip(".,;\"'`)]}>") for u in re.findall(r"https?://[^\s\"'`<>]+", text)]
+    api_urls = [u for u in urls if not re.search(r"(\.sh|\.ps1|\.py|/install/)", u, re.I)]
+    picked_url = ""
+    for u in api_urls:
+        if "/v1" in u or "api." in u or "generativelanguage" in u or "mineru" in u:
+            picked_url = u
+            break
+    if not picked_url and api_urls:
+        picked_url = api_urls[0]
+
+    # Key 识别
+    gemini_m = re.search(r"\b(AIza[0-9A-Za-z_-]{20,})\b", text)
+    sk_m = re.search(r"\b(sk-[0-9A-Za-z._-]{16,})\b", text)
+    jwt_m = re.search(r"\b(eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,})\b", text)
+    kv_m = re.search(r"(?:API_KEY|TOKEN|Bearer)\s*[:=\s]+\s*[\"']?([A-Za-z0-9._-]{16,})[\"']?", text, re.I)
+
+    key = ""
+    engine = "openai_compat"
+    if gemini_m:
+        engine = "gemini_api"
+        key = gemini_m.group(1)
+    elif jwt_m and ("mineru" in text.lower() or "mineru.net" in picked_url.lower()):
+        engine = "mineru_cloud"
+        key = jwt_m.group(1)
+    elif sk_m:
+        engine = "openai_compat"
+        key = sk_m.group(1)
+    elif kv_m:
+        key = kv_m.group(1)
+        if "mineru" in text.lower() or "mineru.net" in picked_url.lower():
+            engine = "mineru_cloud"
+        elif "gemini" in text.lower() or "generativelanguage" in picked_url.lower():
+            engine = "gemini_api"
+
+    if not picked_url:
+        if engine == "gemini_api":
+            picked_url = "https://generativelanguage.googleapis.com"
+        elif engine == "mineru_cloud":
+            picked_url = "https://mineru.net"
+        else:
+            picked_url = "https://api.openai.com/v1"
+    elif engine == "openai_compat":
+        # 若粘贴了域名根路径如 https://api.hao.ai 且无 /v1，自动补全 /v1
+        if re.match(r"^https?://[^/]+/?$", picked_url):
+            picked_url = picked_url.rstrip("/") + "/v1"
+
+    model_m = re.search(
+        r"(?:model\s*[:=]\s*[\"']?([A-Za-z0-9._-]+)|\b(gpt-[0-9A-Za-z._-]+|gemini-[0-9A-Za-z._-]+|claude-[0-9A-Za-z._-]+|qwen[0-9A-Za-z._-]*|deepseek-[0-9A-Za-z._-]+)\b)",
+        text,
+        re.I,
+    )
+    model = (model_m.group(1) or model_m.group(2)) if model_m else ""
+    return {"engine": engine, "base_url": picked_url, "key": key, "model": model}
+
+
+@router.post("/engines/openai_compat/models")
+def fetch_openai_models(body: dict = Body(default={})):
+    s = load_settings()
+    conf = (s.get("engines") or {}).get("openai_compat") or {}
+    base_url = str(body.get("base_url") or conf.get("base_url") or "").strip()
+    api_key = str(body.get("api_key") or conf.get("api_key") or "").strip()
+    if not base_url or not api_key:
+        raise HTTPException(400, "请先填写 Base URL 与 API Key")
+    models = _fetch_openai_models(base_url, api_key)
+    if not models:
+        raise HTTPException(400, "未能从 /models 拉取到模型列表，请检查 Base URL 与 Key 是否有效")
+    return {"models": models, "recommended": _pick_best_model(models, str(conf.get("model") or ""))}
+
+
+@router.post("/engines/quick-parse")
+def quick_parse_and_connect(body: dict = Body(...)):
+    raw_text = str(body.get("raw_text") or "").strip()
+    if not raw_text:
+        raise HTTPException(400, "请先粘贴包含 API Key 或 Base URL 的内容")
+
+    parsed = _parse_api_snippet(raw_text)
+    eng_name = parsed["engine"]
+    if not parsed["key"]:
+        raise HTTPException(400, "未能从粘贴内容中识别出 API Key / Token，请检查是否包含完整密钥")
+
+    fetched_models: list[str] = []
+    if eng_name == "openai_compat":
+        fetched_models = _fetch_openai_models(parsed["base_url"], parsed["key"])
+        if not parsed["model"]:
+            parsed["model"] = _pick_best_model(fetched_models, "gpt-4o-mini")
+    elif eng_name == "gemini_api" and not parsed["model"]:
+        parsed["model"] = "gemini-2.5-flash"
+
+    should_save = bool(body.get("save", True))
+    set_default = bool(body.get("set_default", False))
+    should_test = bool(body.get("test", True))
+
+    patch: dict = {"engines": {}}
+    if eng_name == "mineru_cloud":
+        patch["engines"]["mineru_cloud"] = {
+            "base_url": parsed["base_url"],
+            "api_token": parsed["key"],
+        }
+    elif eng_name == "gemini_api":
+        patch["engines"]["gemini_api"] = {
+            "base_url": parsed["base_url"],
+            "model": parsed["model"],
+            "api_key": parsed["key"],
+        }
+    else:
+        patch["engines"]["openai_compat"] = {
+            "base_url": parsed["base_url"],
+            "model": parsed["model"],
+            "api_key": parsed["key"],
+        }
+
+    if set_default:
+        patch["default_cut_engine"] = eng_name
+        patch["default_parse_engine"] = eng_name
+
+    saved = public_settings(save_settings(patch)) if should_save else public_settings()
+    test_res = test_engine(eng_name) if (should_test and should_save) else None
+
+    return {
+        "detected": {
+            "engine": eng_name,
+            "base_url": parsed["base_url"],
+            "model": parsed["model"],
+            "key_masked": f"{parsed['key'][:6]}…{parsed['key'][-4:]}" if len(parsed["key"]) > 10 else "••••",
+        },
+        "models": fetched_models,
+        "test": test_res,
+        "settings": saved,
+        "engines": list_engines(),
+    }
+
+
+@router.get("/telemetry/summary")
+def telemetry_summary():
+    cut_eng = get_engine(None, purpose="cut")
+    parse_eng = get_engine(None, purpose="parse")
+    defaults = {
+        "cut": {"engine": cut_eng.name, "label": cut_eng.label, "model": cut_eng.model_display()},
+        "parse": {"engine": parse_eng.name, "label": parse_eng.label, "model": parse_eng.model_display()},
+    }
+    return telemetry.get_summary(defaults=defaults)
+
+
+@router.delete("/telemetry/history")
+def telemetry_clear():
+    telemetry.clear_history()
+    return {"ok": True}
+
+
+@router.get("/dictionaries")
+def dictionaries():
+    s = load_settings()
+    custom = [str(x).strip() for x in (s.get("custom_error_tags") or []) if str(x).strip()]
+    merged = list(dict.fromkeys([*ERROR_TAGS, *custom]))
+    return {
+        "fixed_error_tags": ERROR_TAGS,
+        "custom_error_tags": custom,
+        "error_tags": merged,
+        "qtypes": QTYPES,
+        "subjects": SUBJECTS,
+        "roles": ROLES,
+    }
+
+
+@router.post("/dictionaries/error-tags")
+def add_custom_error_tag(body: dict = Body(...)):
+    tag = str(body.get("tag") or "").strip()
+    if not tag:
+        raise HTTPException(400, "请输入自定义错因标签名称")
+    s = load_settings()
+    custom = [str(x).strip() for x in (s.get("custom_error_tags") or []) if str(x).strip()]
+    if tag not in ERROR_TAGS and tag not in custom:
+        custom.append(tag)
+        save_settings({"custom_error_tags": custom})
+    return dictionaries()
+
+
+@router.delete("/dictionaries/error-tags")
+def delete_custom_error_tag(tag: str = ""):
+    tag = tag.strip()
+    s = load_settings()
+    custom = [str(x).strip() for x in (s.get("custom_error_tags") or []) if str(x).strip() and str(x).strip() != tag]
+    save_settings({"custom_error_tags": custom})
+    return dictionaries()
+
+
+@router.get("/jobs")
+def list_jobs(status: str | None = None, ref_type: str | None = None, ref_id: int | None = None, limit: int = 40):
+    where, args = ["1=1"], []
+    for k, v in (("status", status), ("ref_type", ref_type), ("ref_id", ref_id)):
+        if v is not None:
+            where.append(f"{k}=?")
+            args.append(v)
+    return db.q(f"SELECT * FROM jobs WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT ?", *args, limit)
+
+
+@router.get("/jobs/{jid}")
+def get_job(jid: int):
+    j = db.q1("SELECT * FROM jobs WHERE id=?", jid)
+    if not j:
+        raise HTTPException(404, "任务不存在")
+    return j
+
+
+@router.post("/jobs/{jid}/cancel")
+def cancel_job(jid: int):
+    j = jobs.cancel(jid)
+    if not j:
+        raise HTTPException(404, "任务不存在")
+    return j
+
+
+@router.get("/files/{rel_path:path}")
+def get_file(rel_path: str):
+    target = (FILES_DIR / rel_path).resolve()
+    root = FILES_DIR.resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        raise HTTPException(404, "文件不存在")
+    return FileResponse(target)
+
+
+@router.post("/demo/seed")
+def seed_demo():
+    """一键生成演示班级、学生、本周周期、三端错题样图和教辅 PDF，便于零成本走通全流程。"""
+    existing = db.q1("SELECT id FROM classes WHERE name='初二(3)班'")
+    if existing:
+        cls_id = existing["id"]
+    else:
+        cls_id = db.insert(
+            "classes",
+            {
+                "name": "初二(3)班",
+                "grade": "八年级",
+                "subject": "数学",
+                "schedule_weekday": 4,
+                "schedule_time": "20:00",
+                "auto_trigger": 1,
+                "created_at": db.now(),
+            },
+        )
+
+    student_ids = {}
+    for sname in ("张明轩", "李思琪", "王晨阳"):
+        st = db.q1("SELECT id FROM students WHERE class_id=? AND name=?", cls_id, sname)
+        student_ids[sname] = st["id"] if st else db.insert(
+            "students", {"name": sname, "class_id": cls_id, "note": "", "created_at": db.now()}
+        )
+
+    today = datetime.now().date()
+    week_no = today.isocalendar().week
+    cyc_title = f"{today.year}年第{week_no}周 · 二次根式与勾股周集"
+    cyc = db.q1("SELECT * FROM cycles WHERE class_id=? AND title=?", cls_id, cyc_title)
+    if not cyc:
+        monday = today - timedelta(days=today.weekday())
+        friday = monday + timedelta(days=4)
+        cyc_id = db.insert(
+            "cycles",
+            {
+                "title": cyc_title,
+                "class_id": cls_id,
+                "subject": "数学",
+                "start_date": monday.isoformat(),
+                "end_date": (monday + timedelta(days=6)).isoformat(),
+                "trigger_at": f"{friday.isoformat()}T20:00",
+                "auto_trigger": 1,
+                "status": "collecting",
+                "created_at": db.now(),
+            },
+        )
+    else:
+        cyc_id = cyc["id"]
+
+    # 确保有一条免登 H5 收集链接
+    link = db.q1("SELECT * FROM collect_links WHERE cycle_id=? AND active=1", cyc_id)
+    if not link:
+        db.insert(
+            "collect_links",
+            {
+                "token": f"demo-c{cyc_id}",
+                "class_id": cls_id,
+                "cycle_id": cyc_id,
+                "role": "any",
+                "label": "三端通用收集码",
+                "active": 1,
+                "expires_at": (datetime.now() + timedelta(days=30)).isoformat(timespec="seconds"),
+                "created_at": db.now(),
+            },
+        )
+
+    # 若周期内尚无图片，生成两张模拟三端上传的作业图片（家长端 1 张 + 学生端 1 张）
+    if not db.q("SELECT id FROM pages WHERE cycle_id=?", cyc_id):
+        sample_pdf = FILES_DIR / "uploads" / "_demo_hw.pdf"
+        pdfutil.make_test_pdf(
+            [
+                [
+                    "初二(3)班 周练错题页（家长拍照上传）",
+                    "1. 已知二次根式 √(2x-4) 在实数范围内有意义，求 x 的取值范围。",
+                    "   [学生手写]：2x-4 > 0 => x > 2 （红笔圈出：漏了等于0）",
+                    "2. 计算：√18 - √8 + √(1/2)",
+                    "   [学生手写]：= 3√2 - 2√2 + 1/2 （错）",
+                    "3. 在 Rt△ABC 中，∠C=90°，AC=6，BC=8，求斜边 AB 上的高 CD。",
+                ],
+                [
+                    "初二(3)班 课堂练习错题页（学生拍照上传）",
+                    "1. 若最简二次根式 √(a+1) 与 √(2a-3) 是同类二次根式，求 a 的值。",
+                    "   [学生手写]：卡壳未动笔",
+                    "2. 如图直角三角形斜边长 13，一条直角边为 5，求斜边上的高。",
+                ],
+            ],
+            sample_pdf,
+        )
+        for pno, (stu_name, role, note) in enumerate(
+            [("张明轩", "parent", "周五晚家长拍的周末练习第1、2题错了"), ("李思琪", "student", "等面积法那题不会")]
+        ):
+            uid = db.insert(
+                "uploads",
+                {
+                    "cycle_id": cyc_id,
+                    "class_id": cls_id,
+                    "student_id": student_ids[stu_name],
+                    "uploader_role": role,
+                    "uploader_name": f"{stu_name}({role})",
+                    "note": note,
+                    "original_name": f"demo_{pno + 1}.png",
+                    "rel_path": pdfutil.rel(sample_pdf),
+                    "sha256": f"demo-{cyc_id}-{pno}",
+                    "kind": "image",
+                    "page_count": 1,
+                    "status": "split",
+                    "created_at": db.now(),
+                },
+            )
+            dst = FILES_DIR / "pages" / str(cyc_id) / f"demo_p{pno + 1}.png"
+            w, h = pdfutil.render_pdf_page(sample_pdf, pno, dst, dpi=150)
+            db.insert(
+                "pages",
+                {
+                    "upload_id": uid,
+                    "cycle_id": cyc_id,
+                    "student_id": student_ids[stu_name],
+                    "uploader_role": role,
+                    "source_page": 1,
+                    "rel_path": pdfutil.rel(dst),
+                    "width": w,
+                    "height": h,
+                    "rotation": 0,
+                    "cut_status": "pending",
+                    "created_at": db.now(),
+                },
+            )
+
+    # 若还没有演示教辅，生成一本自带文字层的 2 页教辅 PDF 并自动拆好题
+    book = db.q1("SELECT * FROM books WHERE title='初二数学·举一反三同步教辅（演示版）'")
+    if not book:
+        book_pdf = FILES_DIR / "books" / "demo_textbook.pdf"
+        pdfutil.make_test_pdf(
+            [
+                [
+                    "专题一 二次根式有意义的条件与化简",
+                    "例1 若二次根式 √(3x-6) 在实数范围内有意义，则 x 的取值范围是（ ） A. x>2 B. x>=2 C. x<2 D. x<=2",
+                    "2. 计算：√27 - √12 + √(1/3)，先化为最简二次根式并进行分母有理化。",
+                    "3. 已知 √(x-1) + √(1-x) = y + 2，求 x + y 的值。",
+                ],
+                [
+                    "专题二 勾股定理与等面积法求高",
+                    "例2 在 Rt△ABC 中，∠C=90°，AC=5，BC=12，则斜边 AB 上的高 CD 为多少？（提示：用等面积法）",
+                    "2. 已知直角三角形两直角边分别为 9 和 12，求斜边及斜边上的高。",
+                ],
+            ],
+            book_pdf,
+        )
+        info = pdfutil.probe_pdf(book_pdf)
+        bid = db.insert(
+            "books",
+            {
+                "title": "初二数学·举一反三同步教辅（演示版）",
+                "subject": "数学",
+                "grade": "八年级",
+                "edition": "演示版",
+                "original_name": "demo_textbook.pdf",
+                "rel_path": pdfutil.rel(book_pdf),
+                "sha256": pdfutil.sha256_file(book_pdf),
+                "page_count": info["page_count"],
+                "has_text_layer": 1,
+                "has_outline": 0,
+                "page_offset": 0,
+                "status": "ready",
+                "created_at": db.now(),
+            },
+        )
+        db.insert("book_toc", {"book_id": bid, "title": "专题一 二次根式与化简", "level": 1, "book_page": 1, "pdf_page": 1, "sort_key": 1})
+        db.insert("book_toc", {"book_id": bid, "title": "专题二 勾股定理与等面积法", "level": 1, "book_page": 2, "pdf_page": 2, "sort_key": 2})
+
+        eng = get_engine("mock", purpose="parse")
+        for pno in range(1, info["page_count"] + 1):
+            pimg = FILES_DIR / "cache_book_demo" / f"p{pno}.png"
+            pimg.parent.mkdir(parents=True, exist_ok=True)
+            pdfutil.render_pdf_page(book_pdf, pno - 1, pimg, dpi=150)
+            txt = pdfutil.page_text(book_pdf, pno - 1)
+            qs = eng.parse_book_page(pimg, "数学", txt)
+            for idx, q in enumerate(qs, 1):
+                crop_path = FILES_DIR / "crops" / str(bid) / f"p{pno}_q{idx}.png"
+                if q.get("bbox"):
+                    pdfutil.crop_bbox(pimg, q["bbox"], crop_path)
+                    crop_rel = pdfutil.rel(crop_path)
+                else:
+                    crop_rel = None
+                qid = db.insert(
+                    "book_questions",
+                    {
+                        "book_id": bid,
+                        "pdf_page": pno,
+                        "label": q["label"],
+                        "stem_text": q["stem_text"],
+                        "qtype": q["qtype"],
+                        "options": q.get("options") or [],
+                        "difficulty": q.get("difficulty") or 3,
+                        "knowledge_points": q.get("knowledge_points") or [],
+                        "answer_text": q.get("answer_text") or "",
+                        "analysis_text": q.get("analysis_text") or "",
+                        "bbox": q.get("bbox"),
+                        "crop_rel_path": crop_rel,
+                        "chapter": q.get("chapter") or "",
+                        "verified": 1,
+                        "created_at": db.now(),
+                    },
+                )
+                matching.index_question(qid, q["stem_text"], q.get("knowledge_points") or [], q.get("chapter") or "")
+            db.insert(
+                "book_pages",
+                {"book_id": bid, "pdf_page": pno, "status": "done", "question_count": len(qs), "updated_at": db.now()},
+            )
+
+    return {"ok": True, "class_id": cls_id, "cycle_id": cyc_id}

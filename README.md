@@ -1,0 +1,77 @@
+# 错题周集与举一反三排版工作台（wrong-question-h5）
+
+面向 **家长 / 学生 / 老师** 三端 H5 采集、定时周期汇总、只切题选错、错题结构化与错因分析、教辅 PDF 拆题匹配、上课讲义组合排版、题卡（`.qcards` / `.json`）转换与 **WorkBuddy MCP** 接入的全流程工作台。
+
+## 核心能力（无自动批改）
+
+1. **三端 H5 采集**：手机浏览器或扫码链接按「班级 / 学生 / 周期」上传一周错题照片或 PDF。
+2. **定时 / 手动汇总**：支持设置每周定时汇总或一键触发切题。
+3. **只切题 + 手动选错**：自动切出页面每道题的坐标框（支持手动拖拽增删改框），人工勾选真正的错题。
+4. **结构化 + 错因分析**：只对选中错题提取题干/公式/选项/知识点并做错因诊断；同时区分「学生错因」与「纯解题答案解析」。
+5. **教辅 PDF 拆题 + FTS5 搜题匹配**：上传教辅 PDF 拆题入库，按知识点与题干匹配举一反三变式题，支持 AI 变式。
+6. **多格式导出 & 题卡转换（v1.4.6）**：
+   - 导出自包含 A4 上课讲义 HTML、`.gddoc.md`、错因学情报告、命题者视角出卷报告；
+   - 将 **错题原题、教辅题目、举一反三变式** 转换为 `question-card-extractor-chat` v1.4.6 规范的 `.qcards` (JSONL) / `.json` / 含图 `.zip`，内置 24 门课程知识点树匹配与转换历史记录。
+7. **WorkBuddy / AI 客户端 MCP 接入**：内置 **12 个 MCP 工具**，同时提供 **Streamable HTTP**（`http://127.0.0.1:8770/mcp`）与 **stdio** 两种协议。
+
+---
+
+## 一键在本地打开使用（Windows & macOS 通用）
+
+> 你不需要自己安装 Node.js 或手动配置 Python，脚本会自动安装 `uv` 与独立 Python 3.12 环境。
+
+### 方式 1：让 WorkBuddy 一句话帮你部署并操作（推荐）
+
+打开 **WorkBuddy**，直接把仓库地址发给它：
+
+> 帮我读取 `https://github.com/jasonmuxuan/wrong-question-h5` 里的 `SKILL.md`，把这个项目部署到本地并启动，同时接入它的 MCP 服务，之后我就可以直接让你读取错题和讲义数据。
+
+或直接在 WorkBuddy 的 MCP 配置（macOS：`~/.workbuddy/mcp.json`；Windows：`%USERPROFILE%\.workbuddy\mcp.json`）中添加免 Clone 的 `uvx` 入口：
+
+```json
+{
+  "mcpServers": {
+    "wrong-question-h5": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/jasonmuxuan/wrong-question-h5", "wqh-mcp"]
+    }
+  }
+}
+```
+
+### 方式 2：一行命令一键拉取、配置 MCP 并启动
+
+- **macOS（Terminal）**：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/jasonmuxuan/wrong-question-h5/main/install_and_run.sh | bash
+  ```
+- **Windows（PowerShell）**：
+  ```powershell
+  irm https://raw.githubusercontent.com/jasonmuxuan/wrong-question-h5/main/install_and_run.ps1 | iex
+  ```
+
+启动后浏览器会自动打开：`http://127.0.0.1:8770/handouts`
+在「引擎定时」页面（`http://127.0.0.1:8770/settings`）可随时查看与复制 MCP 链接或一键切换 WorkBuddy 接入方式。
+
+### 方式 3：免 Clone 极速体验（需已安装 `uv`）
+
+```bash
+uvx --from git+https://github.com/jasonmuxuan/wrong-question-h5 wqh-server --lan --port 8770
+```
+
+*(注：通过 `uvx` 直接运行时，个人数据库与文件默认保存在 `~/WrongQuestionH5/data`；若需本地离线 MinerU 4.3 模型支持，请用方式 2 clone 后在 `backend/` 下安装 `mineru`。)*
+
+---
+
+## 开发者本地源码运行
+
+```bash
+# 后端
+cd backend
+uv sync
+uv run python -m app --lan   # 默认端口 8770
+
+# 前端热更新开发（可选，仓库已自带预构建 frontend/dist）
+cd frontend
+npm install && npm run dev   # http://localhost:5174（代理 /api -> 8770）
+```

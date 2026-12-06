@@ -1,0 +1,1138 @@
+import { useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { QRCodeSVG } from 'qrcode.react';
+import {
+  CheckSquare,
+  Crop,
+  Edit3,
+  FileCode2,
+  Layers,
+  Plus,
+  QrCode,
+  RefreshCw,
+  RotateCw,
+  Scissors,
+  Sparkles,
+  Square,
+  Trash2,
+  Upload,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { apiDelete, apiGet, apiPatch, apiPost, toast, uploadWithProgress } from '../api/client';
+import { AutoTextarea } from '../components/AutoTextarea';
+import { MascotBot } from '../components/CartoonArt';
+import { MathText } from '../components/MathText';
+import { QCardExportModal, type QCardExportTarget } from '../components/QCardExportModal';
+import type {
+  ClassRoom,
+  CollectedPage,
+  CollectLink,
+  Cycle,
+  EngineInfo,
+  QuestionCut,
+  WrongItem,
+} from '../api/types';
+
+type TabKey = 'pool' | 'cut' | 'wrong';
+
+export function CycleWorkspacePage() {
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const uploadRef = useRef<HTMLInputElement>(null);
+
+  const [selectedCycleId, setSelectedCycleId] = useState<number | null>(null);
+  const [tab, setTab] = useState<TabKey>('cut');
+  const [activePageId, setActivePageId] = useState<number | null>(null);
+  const [cutEngine, setCutEngine] = useState<string>('');
+  const [parseEngine, setParseEngine] = useState<string>('');
+  const [qrOpen, setQrOpen] = useState(false);
+  const [newClassOpen, setNewClassOpen] = useState(false);
+  const [className, setClassName] = useState('');
+  const [subject, setSubject] = useState('数学');
+  const [busyMsg, setBusyMsg] = useState('');
+  const [qcardTarget, setQcardTarget] = useState<QCardExportTarget | null>(null);
+
+  // 手动框选画布状态（0~1000 归一化）
+  const imgWrapRef = useRef<HTMLDivElement>(null);
+  const [drawStart, setDrawStart] = useState<{ x: number; y: number } | null>(null);
+  const [drawCur, setDrawCur] = useState<{ x: number; y: number } | null>(null);
+
+  const classesQ = useQuery<ClassRoom[]>({ queryKey: ['classes'], queryFn: () => apiGet('/api/classes') });
+  const cyclesQ = useQuery<Cycle[]>({ queryKey: ['cycles'], queryFn: () => apiGet('/api/cycles') });
+  const enginesQ = useQuery<EngineInfo[]>({ queryKey: ['engines'], queryFn: () => apiGet('/api/engines') });
+  const dictQ = useQuery<{
+    fixed_error_tags: string[];
+    custom_error_tags: string[];
+    error_tags: string[];
+    qtypes: string[];
+  }>({
+    queryKey: ['dictionaries'],
+    queryFn: () => apiGet('/api/dictionaries'),
+  });
+  const sysQ = useQuery<{ lan_urls: string[]; port: number }>({
+    queryKey: ['system-info'],
+    queryFn: () => apiGet('/api/system/info'),
+  });
+
+  const activeCycle = cyclesQ.data?.find((c) => c.id === selectedCycleId) || cyclesQ.data?.[0];
+
+  const pagesQ = useQuery<CollectedPage[]>({
+    queryKey: ['cycle-pages', activeCycle?.id],
+    queryFn: () => apiGet(`/api/cycles/${activeCycle!.id}/pages`),
+    enabled: Boolean(activeCycle?.id),
+  });
+
+  const wrongQ = useQuery<WrongItem[]>({
+    queryKey: ['wrong-items', activeCycle?.id],
+    queryFn: () => apiGet(`/api/wrong-items?cycle_id=${activeCycle!.id}`),
+    enabled: Boolean(activeCycle?.id),
+  });
+
+  const linksQ = useQuery<CollectLink[]>({
+    queryKey: ['collect-links', activeCycle?.id],
+    queryFn: () => apiGet(`/api/collect-links?cycle_id=${activeCycle!.id}`),
+    enabled: Boolean(activeCycle?.id) && qrOpen,
+  });
+
+  const pages = pagesQ.data || [];
+  const activePage = pages.find((p) => p.id === activePageId) || pages[0];
+  const allCuts = pages.flatMap((p) => p.cuts.map((c) => ({ ...c, page_student: p.student_name, page_role: p.uploader_role })));
+  const selectedWrongCuts = allCuts.filter((c) => c.is_selected_wrong);
+
+  const refreshAll = () => {
+    qc.invalidateQueries({ queryKey: ['classes'] });
+    qc.invalidateQueries({ queryKey: ['cycles'] });
+    qc.invalidateQueries({ queryKey: ['cycle-pages', activeCycle?.id] });
+    qc.invalidateQueries({ queryKey: ['wrong-items', activeCycle?.id] });
+    qc.invalidateQueries({ queryKey: ['telemetry-summary'] });
+  };
+
+  const resolveEngineDesc = (chosen: string) => {
+    if (!chosen) return '当前默认配置（详见顶部算力条）';
+    const found = enginesQ.data?.find((e) => e.name === chosen);
+    return found ? `${found.label}${found.model ? ` · 模型 ${found.model}` : ''}` : chosen;
+  };
+
+  const handleSeedDemo = async () => {
+    setBusyMsg('正在生成演示班级、三端错题样图和示例教辅…');
+    try {
+      const res = await apiPost<{ cycle_id: number }>('/api/demo/seed');
+      setSelectedCycleId(res.cycle_id);
+      setTab('cut');
+      toast('已加载演示数据！可点击「立即汇总切题」体验只切题与选错');
+      refreshAll();
+      qc.invalidateQueries({ queryKey: ['books'] });
+    } finally {
+      setBusyMsg('');
+    }
+  };
+
+  const handleCreateClassAndCycle = async () => {
+    if (!className.trim()) return;
+    const cls = await apiPost<ClassRoom>('/api/classes', { name: className.trim(), subject });
+    const cyc = await apiPost<Cycle>('/api/cycles', { class_id: cls.id, subject });
+    setSelectedCycleId(cyc.id);
+    setClassName('');
+    setNewClassOpen(false);
+    toast('已创建班级与本周收集周期');
+    refreshAll();
+  };
+
+  const handleNewCycle = async () => {
+    if (!activeCycle && (!classesQ.data || classesQ.data.length === 0)) {
+      setNewClassOpen(true);
+      return;
+    }
+    const cid = activeCycle?.class_id || classesQ.data![0].id;
+    const cyc = await apiPost<Cycle>('/api/cycles', { class_id: cid });
+    setSelectedCycleId(cyc.id);
+    toast('已新建周期');
+    refreshAll();
+  };
+
+  const handleUploadWorkspace = async (fl: FileList | null) => {
+    if (!fl || !activeCycle) return;
+    const fd = new FormData();
+    Array.from(fl).forEach((f) => fd.append('files', f));
+    fd.append('uploader_role', 'teacher');
+    setBusyMsg('正在上传并拆页…');
+    try {
+      await uploadWithProgress(`/api/cycles/${activeCycle.id}/uploads`, fd);
+      toast('上传成功');
+      refreshAll();
+    } finally {
+      setBusyMsg('');
+    }
+  };
+
+  const handleSummarizeCut = async (force = false) => {
+    if (!activeCycle) return;
+    setBusyMsg(`正在执行只切题汇总（算力：${resolveEngineDesc(cutEngine)}）…`);
+    setTimeout(() => qc.invalidateQueries({ queryKey: ['telemetry-summary'] }), 250);
+    try {
+      const res = await apiPost<{ done_pages: number; total_cuts: number; model?: string }>(
+        `/api/cycles/${activeCycle.id}/summarize`,
+        { engine: cutEngine || undefined, force },
+      );
+      toast(`汇总切题完成（${res.model || '默认'}）：处理 ${res.done_pages} 页，切出 ${res.total_cuts} 道题`);
+      setTab('cut');
+      refreshAll();
+    } finally {
+      setBusyMsg('');
+    }
+  };
+
+  const toggleCutWrong = async (c: QuestionCut) => {
+    await apiPatch(`/api/cuts/${c.id}`, { is_selected_wrong: !c.is_selected_wrong });
+    qc.invalidateQueries({ queryKey: ['cycle-pages', activeCycle?.id] });
+    qc.invalidateQueries({ queryKey: ['cycles'] });
+  };
+
+  const handleStructureSelected = async () => {
+    if (!activeCycle) return;
+    setBusyMsg(`正在结构化与错因诊断（算力：${resolveEngineDesc(parseEngine)}）…`);
+    setTimeout(() => qc.invalidateQueries({ queryKey: ['telemetry-summary'] }), 250);
+    try {
+      const res = await apiPost<{ count: number }>(`/api/cycles/${activeCycle.id}/structure-wrong`, {
+        engine: parseEngine || undefined,
+      });
+      toast(`已完成 ${res.count} 道错题的结构化与错因诊断`);
+      setTab('wrong');
+      refreshAll();
+    } finally {
+      setBusyMsg('');
+    }
+  };
+
+  const handleComposeHandout = async () => {
+    if (!activeCycle) return;
+    setBusyMsg('正在匹配教辅变式题并生成排版草稿…');
+    try {
+      const h = await apiPost<{ id: number }>('/api/handouts/compose', { cycle_id: activeCycle.id });
+      toast('已生成错题讲义组合！');
+      navigate(`/handouts/${h.id}`);
+    } finally {
+      setBusyMsg('');
+    }
+  };
+
+  const handleCreateQrLink = async () => {
+    if (!activeCycle) return;
+    setQrOpen(true);
+    await apiPost('/api/collect-links', { cycle_id: activeCycle.id, role: 'any' });
+    qc.invalidateQueries({ queryKey: ['collect-links', activeCycle.id] });
+  };
+
+  // 原图手动画框
+  const normPoint = (clientX: number, clientY: number) => {
+    const rect = imgWrapRef.current?.getBoundingClientRect();
+    if (!rect) return null;
+    return {
+      x: Math.max(0, Math.min(1000, ((clientX - rect.left) / rect.width) * 1000)),
+      y: Math.max(0, Math.min(1000, ((clientY - rect.top) / rect.height) * 1000)),
+    };
+  };
+
+  const finishDraw = async () => {
+    if (!drawStart || !drawCur || !activePage) {
+      setDrawStart(null);
+      setDrawCur(null);
+      return;
+    }
+    const x0 = Math.min(drawStart.x, drawCur.x);
+    const y0 = Math.min(drawStart.y, drawCur.y);
+    const x1 = Math.max(drawStart.x, drawCur.x);
+    const y1 = Math.max(drawStart.y, drawCur.y);
+    setDrawStart(null);
+    setDrawCur(null);
+    if (x1 - x0 < 35 || y1 - y0 < 25) return;
+    await apiPost(`/api/pages/${activePage.id}/cuts`, {
+      bbox: [Math.round(x0), Math.round(y0), Math.round(x1), Math.round(y1)],
+      is_selected_wrong: true,
+    });
+    toast('已手动画框切出并勾选为错题');
+    refreshAll();
+  };
+
+  const baseHost =
+    sysQ.data?.lan_urls?.[0] || `${window.location.protocol}//${window.location.host}`;
+
+  return (
+    <div className="space-y-4">
+      {/* 顶部霓虹科技卡通控制条 */}
+      <div className="card p-4 space-y-3 relative overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-cyan-400 via-blue-500 to-violet-600 flex items-center justify-center shadow-neon-blue shrink-0">
+              <Layers className="w-6 h-6 text-white" />
+            </div>
+            <div>
+              <h1 className="text-lg font-extrabold text-ink-primary flex items-center gap-2">
+                错题周集 · 切题选错工作台
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-gradient-to-r from-cyan-500 to-indigo-600 text-white">
+                  NEON AI
+                </span>
+              </h1>
+              <p className="text-xs text-ink-muted mt-0.5">
+                三端收集一周错题 → 到点只切题（不批改） → 手动选错题 → 结构化与错因 → 匹配教辅排版
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button onClick={handleSeedDemo} className="btn btn-soft text-xs">
+              <Sparkles className="w-3.5 h-3.5" /> 加载演示样例
+            </button>
+            <button onClick={() => setNewClassOpen(true)} className="btn btn-outline text-xs">
+              <Plus className="w-3.5 h-3.5" /> 新建班级
+            </button>
+            <button onClick={handleNewCycle} className="btn btn-outline text-xs">
+              新建周集
+            </button>
+          </div>
+        </div>
+
+        {cyclesQ.data && cyclesQ.data.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <select
+              value={activeCycle?.id || ''}
+              onChange={(e) => {
+                setSelectedCycleId(Number(e.target.value));
+                setActivePageId(null);
+              }}
+              className="input flex-1 min-w-[210px] max-w-sm font-semibold"
+            >
+              {cyclesQ.data.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.class_name} · {c.title}（{c.counts.pages_count}页 / 已选错{c.counts.selected_wrong_cuts}题）
+                </option>
+              ))}
+            </select>
+
+            <button onClick={() => setQrOpen(true)} className="btn btn-outline text-xs">
+              <QrCode className="w-3.5 h-3.5 text-brand" /> 三端 H5 扫码采集码
+            </button>
+
+            <select
+              value={cutEngine}
+              onChange={(e) => setCutEngine(e.target.value)}
+              className="input w-auto max-w-[220px] text-xs"
+              title="切题引擎"
+            >
+              <option value="">切题引擎：默认配置</option>
+              {enginesQ.data?.map((e) => (
+                <option key={e.name} value={e.name}>
+                  {e.label} {!e.configured ? '(未配置)' : ''}
+                </option>
+              ))}
+            </select>
+
+            <button onClick={() => handleSummarizeCut(false)} className="btn btn-primary text-xs">
+              <Scissors className="w-3.5 h-3.5" /> 立即汇总切题
+            </button>
+          </div>
+        )}
+
+        {busyMsg && (
+          <div className="rounded-xl bg-blue-50 border border-blue-200 px-3 py-2 text-xs font-semibold text-brand">
+            {busyMsg}
+          </div>
+        )}
+      </div>
+
+      {/* 新建班级弹窗 */}
+      {newClassOpen && (
+        <div className="card p-4 border-brand/30 bg-blue-soft/30 space-y-3">
+          <div className="text-sm font-bold">新建班级并开启本周收集周期</div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <input
+              value={className}
+              onChange={(e) => setClassName(e.target.value)}
+              placeholder="班级名称（如 初二3班）"
+              className="input"
+            />
+            <input value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="学科" className="input" />
+            <div className="flex gap-2">
+              <button onClick={handleCreateClassAndCycle} className="btn btn-primary flex-1">
+                创建
+              </button>
+              <button onClick={() => setNewClassOpen(false)} className="btn btn-outline">
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 三端 H5 扫码链接弹窗 */}
+      {qrOpen && activeCycle && (
+        <div className="card p-4 border-brand/40 space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="text-sm font-bold">三端 H5 错题收集二维码（家长 / 学生 / 老师通用）</div>
+            <div className="flex gap-2">
+              <button onClick={handleCreateQrLink} className="btn btn-soft text-xs">
+                生成新链接
+              </button>
+              <button onClick={() => setQrOpen(false)} className="btn btn-outline text-xs">
+                关闭
+              </button>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {(linksQ.data || []).slice(0, 2).map((lk) => {
+              const url = `${baseHost}/h5/${lk.token}`;
+              return (
+                <div key={lk.id} className="flex items-center gap-4 p-3 rounded-xl border border-border-light bg-subtle">
+                  <div className="bg-white p-2 rounded-lg border shrink-0">
+                    <QRCodeSVG value={url} size={96} />
+                  </div>
+                  <div className="min-w-0 space-y-1">
+                    <div className="text-xs font-bold text-ink-primary">{lk.label}</div>
+                    <div className="text-[11px] text-ink-muted break-all">{url}</div>
+                    <div className="flex gap-2 pt-1">
+                      <a href={`/h5/${lk.token}`} target="_blank" rel="noreferrer" className="btn btn-soft text-xs py-1 px-2.5">
+                        打开 H5 页
+                      </a>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+            {(!linksQ.data || linksQ.data.length === 0) && (
+              <div className="text-xs text-ink-muted">点击右上角「生成新链接」即可创建免登录 H5 采集码。</div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {!activeCycle ? (
+        <div className="card p-10 text-center flex flex-col items-center gap-3">
+          <MascotBot mood="wizard" size={84} />
+          <div className="text-base font-extrabold text-ink-primary">还没有任何错题收集周期</div>
+          <div className="text-xs text-ink-muted max-w-md">
+            点击上方「加载演示样例」一键体验完整流程，或点击「新建班级」开启本周错题收集之旅。
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* 步骤 Tabs */}
+          <div className="flex gap-2 overflow-x-auto pb-1">
+            {[
+              { id: 'pool', label: `① 三端采集池 (${pages.length}页)` },
+              { id: 'cut', label: `② 只切题 · 选错题 (${selectedWrongCuts.length}/${allCuts.length})` },
+              { id: 'wrong', label: `③ 结构化 & 错因 (${wrongQ.data?.length || 0}题)` },
+            ].map((t) => (
+              <button
+                key={t.id}
+                onClick={() => setTab(t.id as TabKey)}
+                className={`btn text-xs whitespace-nowrap ${tab === t.id ? 'btn-primary' : 'btn-outline'}`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          {/* TAB 1: 三端采集池 */}
+          {tab === 'pool' && (
+            <div className="card p-4 space-y-4">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="text-sm font-bold">已收集图片与 PDF 拆页</div>
+                <div className="flex gap-2">
+                  <button onClick={() => uploadRef.current?.click()} className="btn btn-soft text-xs">
+                    <Upload className="w-3.5 h-3.5" /> 老师本地补传图片/PDF
+                  </button>
+                  <button onClick={() => handleSummarizeCut(true)} className="btn btn-outline text-xs">
+                    <Scissors className="w-3.5 h-3.5" /> 全部重切一次
+                  </button>
+                  <input
+                    ref={uploadRef}
+                    type="file"
+                    accept="image/*,.pdf"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      handleUploadWorkspace(e.target.files);
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {pages.map((p) => (
+                  <div key={p.id} className="border border-border-light rounded-xl p-2.5 bg-subtle space-y-2">
+                    <div className="aspect-[3/4] rounded-lg overflow-hidden bg-white border border-border-light">
+                      <img src={p.url} alt={p.original_name} className="w-full h-full object-contain" />
+                    </div>
+                    <div className="flex items-center justify-between text-xs">
+                      <div>
+                        <span className="font-bold">{p.student_name}</span>
+                        <span className="ml-1.5 px-1.5 py-0.5 rounded bg-blue-50 text-brand text-[10px] font-semibold">
+                          {p.uploader_role === 'parent' ? '家长传' : p.uploader_role === 'teacher' ? '老师传' : '学生传'}
+                        </span>
+                      </div>
+                      <span className={`text-[11px] font-semibold ${p.cut_status === 'done' ? 'text-emerald-600' : 'text-amber-600'}`}>
+                        {p.cut_status === 'done' ? `已切 ${p.cuts.length} 题` : '待切题'}
+                      </span>
+                    </div>
+                    {p.note && <div className="text-[11px] text-ink-muted truncate">{p.note}</div>}
+                    <div className="flex gap-1.5">
+                      <button
+                        onClick={async () => {
+                          await apiPatch(`/api/pages/${p.id}`, { rotation: 90 });
+                          refreshAll();
+                        }}
+                        className="btn btn-outline text-xs py-1 px-2 flex-1"
+                      >
+                        <RotateCw className="w-3 h-3" /> 旋转90°
+                      </button>
+                      <button
+                        onClick={() => {
+                          setActivePageId(p.id);
+                          setTab('cut');
+                        }}
+                        className="btn btn-soft text-xs py-1 px-2 flex-1"
+                      >
+                        <Crop className="w-3 h-3" /> 去切题选错
+                      </button>
+                      <button
+                        onClick={async () => {
+                          await apiDelete(`/api/pages/${p.id}`);
+                          refreshAll();
+                        }}
+                        className="btn btn-outline text-rose-600 text-xs py-1 px-2"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: 只切题 · 交互式手动选错 */}
+          {tab === 'cut' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              {/* 左侧：页面切换 + 原图切题画布 */}
+              <div className="lg:col-span-7 card p-3.5 space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="flex gap-1.5 overflow-x-auto">
+                    {pages.map((p, idx) => (
+                      <button
+                        key={p.id}
+                        onClick={() => setActivePageId(p.id)}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-semibold border whitespace-nowrap ${
+                          activePage?.id === p.id
+                            ? 'bg-brand text-white border-brand'
+                            : 'bg-white text-ink-secondary border-border-light'
+                        }`}
+                      >
+                        第{idx + 1}页 · {p.student_name}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="text-[11px] text-ink-muted">在原图上拖拽可手动画框补切</span>
+                </div>
+
+                {activePage ? (
+                  <div
+                    ref={imgWrapRef}
+                    className="relative select-none border border-border-light rounded-xl overflow-hidden bg-slate-100 cursor-crosshair touch-none"
+                    onPointerDown={(e) => {
+                      const pt = normPoint(e.clientX, e.clientY);
+                      if (pt) {
+                        setDrawStart(pt);
+                        setDrawCur(pt);
+                      }
+                    }}
+                    onPointerMove={(e) => {
+                      if (!drawStart) return;
+                      const pt = normPoint(e.clientX, e.clientY);
+                      if (pt) setDrawCur(pt);
+                    }}
+                    onPointerUp={finishDraw}
+                  >
+                    <img src={activePage.url} alt="原卷" className="w-full block pointer-events-none" />
+                    {/* 已有切题框叠层 */}
+                    {activePage.cuts.map((c) => {
+                      const [x0, y0, x1, y1] = c.bbox;
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={() => toggleCutWrong(c)}
+                          style={{
+                            left: `${x0 / 10}%`,
+                            top: `${y0 / 10}%`,
+                            width: `${(x1 - x0) / 10}%`,
+                            height: `${(y1 - y0) / 10}%`,
+                          }}
+                          className={`absolute border-2 rounded-md transition text-left ${
+                            c.is_selected_wrong
+                              ? 'border-rose-500 bg-rose-500/15'
+                              : 'border-emerald-500/80 bg-emerald-500/5 hover:bg-emerald-500/15'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block text-[10px] font-bold px-1.5 py-0.5 rounded-br text-white ${
+                              c.is_selected_wrong ? 'bg-rose-600' : 'bg-emerald-600'
+                            }`}
+                          >
+                            {c.is_selected_wrong ? `✓ 错题 #${c.seq_no}` : `题 #${c.seq_no}`}
+                          </span>
+                        </button>
+                      );
+                    })}
+                    {/* 正在拖拽绘制的临时框 */}
+                    {drawStart && drawCur && (
+                      <div
+                        style={{
+                          left: `${Math.min(drawStart.x, drawCur.x) / 10}%`,
+                          top: `${Math.min(drawStart.y, drawCur.y) / 10}%`,
+                          width: `${Math.abs(drawCur.x - drawStart.x) / 10}%`,
+                          height: `${Math.abs(drawCur.y - drawStart.y) / 10}%`,
+                        }}
+                        className="absolute border-2 border-dashed border-brand bg-brand/15 pointer-events-none"
+                      />
+                    )}
+                  </div>
+                ) : (
+                  <div className="p-8 text-center text-xs text-ink-muted">暂无页面，请先在「三端采集池」上传或使用扫码入口采集</div>
+                )}
+              </div>
+
+              {/* 右侧：切题裁剪列表 + 勾选错题 */}
+              <div className="lg:col-span-5 space-y-3">
+                <div className="card p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-sm font-extrabold text-ink-primary">
+                      本页切出的题目（{activePage?.cuts.length || 0} 道）
+                    </div>
+                    <div className="flex items-center gap-2 text-xs">
+                      {activePage && activePage.cuts.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await apiPost(`/api/cycles/${activeCycle!.id}/cuts/batch-select`, {
+                                cut_ids: activePage.cuts.map((c) => c.id),
+                                selected: true,
+                              });
+                              refreshAll();
+                            }}
+                            className="text-brand font-bold hover:underline"
+                          >
+                            全选本页
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await apiPost(`/api/cycles/${activeCycle!.id}/cuts/batch-select`, {
+                                cut_ids: activePage.cuts.map((c) => c.id),
+                                selected: false,
+                              });
+                              refreshAll();
+                            }}
+                            className="text-ink-muted hover:text-ink-primary"
+                          >
+                            取消
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {activePage && activePage.cuts.length === 0 && (
+                    <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 space-y-2">
+                      <div>该页尚未切题。点击顶部「立即汇总切题」自动切题，或在左侧原图直接拖拽画框。</div>
+                    </div>
+                  )}
+
+                  <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
+                    {activePage?.cuts.map((c) => (
+                      <div
+                        key={c.id}
+                        className={`rounded-xl border p-2.5 transition ${
+                          c.is_selected_wrong ? 'border-rose-300 bg-rose-50/40' : 'border-border-light bg-subtle'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-1.5">
+                          <button
+                            onClick={() => toggleCutWrong(c)}
+                            className={`inline-flex items-center gap-1.5 text-xs font-bold ${
+                              c.is_selected_wrong ? 'text-rose-700' : 'text-ink-primary'
+                            }`}
+                          >
+                            {c.is_selected_wrong ? (
+                              <CheckSquare className="w-4 h-4 text-rose-600" />
+                            ) : (
+                              <Square className="w-4 h-4 text-slate-400" />
+                            )}
+                            第 {c.seq_no} 题 {c.is_selected_wrong ? '（已选为错题）' : '（点此标为错题）'}
+                          </button>
+                          <button
+                            onClick={async () => {
+                              await apiDelete(`/api/cuts/${c.id}`);
+                              refreshAll();
+                            }}
+                            className="text-xs text-ink-muted hover:text-rose-600"
+                          >
+                            删除框
+                          </button>
+                        </div>
+                        {c.crop_url && (
+                          <img
+                            src={c.crop_url}
+                            alt={`切题${c.seq_no}`}
+                            className="w-full max-h-40 object-contain rounded-lg bg-white border border-border-light"
+                          />
+                        )}
+                        {c.preview_text && <div className="text-[11px] text-ink-muted mt-1">{c.preview_text}</div>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 下一步行动条：霓虹科技卡通行动卡 */}
+                <div className="card-neon p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-extrabold text-cyan-200">
+                      <span className="px-2 py-0.5 rounded-full bg-cyan-400/20 border border-cyan-400/40 text-cyan-200">
+                        已选 {selectedWrongCuts.length} 道错题
+                      </span>
+                    </span>
+                    <span className="text-[11px] text-slate-300">未勾选题目不消耗算力</span>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <select
+                      value={parseEngine}
+                      onChange={(e) => setParseEngine(e.target.value)}
+                      className="w-full min-w-0 rounded-2xl bg-white/10 border-2 border-cyan-400/35 text-white text-xs font-semibold px-3 py-2.5 outline-none focus:border-cyan-300"
+                    >
+                      <option value="" className="text-slate-900">
+                        结构化引擎：跟随系统默认配置
+                      </option>
+                      {enginesQ.data?.map((e) => (
+                        <option key={e.name} value={e.name} className="text-slate-900">
+                          {e.label}
+                        </option>
+                      ))}
+                    </select>
+
+                    <button
+                      disabled={selectedWrongCuts.length === 0}
+                      onClick={handleStructureSelected}
+                      className="btn w-full py-2.5 rounded-2xl bg-gradient-to-r from-cyan-500 via-blue-500 to-violet-600 text-white text-sm font-extrabold shadow-[0_3px_0_0_#1e3a8a,0_6px_18px_rgba(34,211,238,0.35)] hover:brightness-110"
+                    >
+                      <Wand2 className="w-4 h-4" /> 把已选 {selectedWrongCuts.length} 题送去结构化 + 分析错因 →
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: 结构化 & 错因分析 */}
+          {tab === 'wrong' && (
+            <div className="space-y-3">
+              <div className="card p-3.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-sm font-bold">
+                  已结构化错题与错因诊断（{wrongQ.data?.length || 0} 题）
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    disabled={!wrongQ.data || wrongQ.data.length === 0 || !activeCycle}
+                    onClick={() =>
+                      activeCycle &&
+                      setQcardTarget({
+                        title: `${activeCycle.title} · 错题原题`,
+                        source_type: 'wrong_items',
+                        cycle_id: activeCycle.id,
+                      })
+                    }
+                    className="btn btn-outline text-xs"
+                  >
+                    <FileCode2 className="w-3.5 h-3.5" /> 转成题卡 (.qcards / .json)
+                  </button>
+                  <button
+                    disabled={!wrongQ.data || wrongQ.data.length === 0}
+                    onClick={handleComposeHandout}
+                    className="btn btn-primary text-xs"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" /> 匹配教辅题目并组合排版 →
+                  </button>
+                </div>
+              </div>
+
+              {(wrongQ.data || []).map((w) => (
+                <WrongItemCard
+                  key={w.id}
+                  item={w}
+                  fixedTags={dictQ.data?.fixed_error_tags || dictQ.data?.error_tags || []}
+                  customTags={dictQ.data?.custom_error_tags || []}
+                  parseEngine={parseEngine}
+                  onDictChanged={() => qc.invalidateQueries({ queryKey: ['dictionaries'] })}
+                  onChanged={() => qc.invalidateQueries({ queryKey: ['wrong-items', activeCycle?.id] })}
+                  onExportQcard={() =>
+                    setQcardTarget({
+                      title: `错题原题 #${w.id}`,
+                      source_type: 'wrong_items',
+                      wrong_item_ids: [w.id],
+                    })
+                  }
+                />
+              ))}
+
+              {(!wrongQ.data || wrongQ.data.length === 0) && (
+                <div className="card p-8 text-center text-xs text-ink-muted">
+                  请先在「② 只切题 · 选错题」页面勾选错题并点击「结构化 + 分析错因」。
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      )}
+
+      <QCardExportModal target={qcardTarget} onClose={() => setQcardTarget(null)} />
+    </div>
+  );
+}
+
+function WrongItemCard({
+  item,
+  fixedTags,
+  customTags,
+  parseEngine,
+  onDictChanged,
+  onChanged,
+  onExportQcard,
+}: {
+  item: WrongItem;
+  fixedTags: string[];
+  customTags: string[];
+  parseEngine: string;
+  onDictChanged: () => void;
+  onChanged: () => void;
+  onExportQcard: () => void;
+}) {
+  const [stem, setStem] = useState(item.stem_text);
+  const [optionsText, setOptionsText] = useState((item.options || []).join('\n'));
+  const [correctAns, setCorrectAns] = useState(item.correct_answer || '');
+  const [kps, setKps] = useState(item.knowledge_points.join('，'));
+  const [tags, setTags] = useState<string[]>(item.error_tags);
+  const [analysis, setAnalysis] = useState(item.error_analysis);
+  const [tip, setTip] = useState(item.teach_tip);
+  const [editingText, setEditingText] = useState(false);
+  const [newTag, setNewTag] = useState('');
+  const [reanalyzing, setReanalyzing] = useState(false);
+
+  useEffect(() => {
+    setStem(item.stem_text);
+    setOptionsText((item.options || []).join('\n'));
+    setCorrectAns(item.correct_answer || '');
+    setKps(item.knowledge_points.join('，'));
+    setTags(item.error_tags);
+    setAnalysis(item.error_analysis);
+    setTip(item.teach_tip);
+  }, [item]);
+
+  const toggleTag = (t: string) => {
+    setTags((prev) => (prev.includes(t) ? prev.filter((x) => x !== t) : [...prev, t]));
+  };
+
+  const handleAddCustomTag = async () => {
+    const t = newTag.trim();
+    if (!t) return;
+    await apiPost('/api/dictionaries/error-tags', { tag: t });
+    setNewTag('');
+    setTags((prev) => (prev.includes(t) ? prev : [...prev, t]));
+    onDictChanged();
+    toast(`已添加自定义错因标签「${t}」`);
+  };
+
+  const handleRemoveCustomTag = async (t: string) => {
+    await apiDelete(`/api/dictionaries/error-tags?tag=${encodeURIComponent(t)}`);
+    setTags((prev) => prev.filter((x) => x !== t));
+    onDictChanged();
+  };
+
+  const handleReanalyze = async () => {
+    setReanalyzing(true);
+    try {
+      await apiPost(`/api/wrong-items/${item.id}/reanalyze`, { engine: parseEngine || undefined });
+      toast('AI 已重新评判主观错因');
+      onChanged();
+    } finally {
+      setReanalyzing(false);
+    }
+  };
+
+  const save = async (confirm = false) => {
+    await apiPatch(`/api/wrong-items/${item.id}`, {
+      stem_text: stem,
+      options: optionsText
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      correct_answer: correctAns,
+      knowledge_points: kps
+        .split(/[，,、]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      error_tags: tags,
+      error_analysis: analysis,
+      teach_tip: tip,
+      status: confirm ? 'confirmed' : item.status,
+    });
+    setEditingText(false);
+    toast(confirm ? '已确认错因与结构化信息' : '已保存修改');
+    onChanged();
+  };
+
+  const extraItemTags = tags.filter((t) => !fixedTags.includes(t) && !customTags.includes(t));
+  const allCustomTags = Array.from(new Set([...customTags, ...extraItemTags]));
+
+  return (
+    <div className="card p-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <div className="lg:col-span-4 space-y-2">
+        <div className="flex items-center justify-between text-xs">
+          <span className="font-bold text-ink-primary">{item.student_name} · {item.qtype}</span>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+              item.status === 'confirmed' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'
+            }`}
+          >
+            {item.status === 'confirmed' ? '已确认' : '草稿可修订'}
+          </span>
+        </div>
+        {item.crop_url && (
+          <img
+            src={item.crop_url}
+            alt="错题原图"
+            className="w-full max-h-64 object-contain rounded-xl border border-border-light bg-slate-50"
+          />
+        )}
+        {item.handwritten_summary && (
+          <div className="text-[11px] bg-slate-50 rounded-lg p-2.5 text-ink-secondary">
+            <b>手写痕迹：</b>
+            <MathText text={item.handwritten_summary} />
+          </div>
+        )}
+      </div>
+
+      <div className="lg:col-span-8 space-y-3">
+        {/* 结构化题干 & 选项（默认渲染公式，支持点击切换编辑原文） */}
+        <div className="rounded-xl border border-border-light bg-subtle/60 p-3 space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-ink-secondary">结构化题干与选项</span>
+            <button
+              type="button"
+              onClick={() => setEditingText((v) => !v)}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-brand hover:underline"
+            >
+              <Edit3 className="w-3.5 h-3.5" /> {editingText ? '预览公式效果' : '编辑原文 / LaTeX'}
+            </button>
+          </div>
+
+          {editingText ? (
+            <div className="space-y-2">
+              <AutoTextarea
+                value={stem}
+                onChange={(e) => setStem(e.target.value)}
+                minRows={2}
+                className="input"
+                placeholder="题干原文（支持 $...$ LaTeX）"
+              />
+              <AutoTextarea
+                value={optionsText}
+                onChange={(e) => setOptionsText(e.target.value)}
+                minRows={2}
+                className="input text-xs"
+                placeholder="选择题选项（每行一个，如 A. ...）"
+              />
+              <input
+                value={correctAns}
+                onChange={(e) => setCorrectAns(e.target.value)}
+                className="input text-xs"
+                placeholder="参考正确答案（选填）"
+              />
+            </div>
+          ) : (
+            <div className="space-y-1.5 text-sm text-ink-primary leading-relaxed">
+              <div>
+                <MathText text={stem} />
+              </div>
+              {optionsText.trim() && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pl-2 pt-1 text-[13px] text-ink-secondary">
+                  {optionsText
+                    .split('\n')
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                    .map((opt, idx) => (
+                      <div key={idx} className="bg-white rounded-lg px-2.5 py-1 border border-border-light/80">
+                        <MathText text={opt} />
+                      </div>
+                    ))}
+                </div>
+              )}
+              {correctAns && (
+                <div className="text-xs text-emerald-700 bg-emerald-50/70 rounded-lg px-2.5 py-1 mt-1">
+                  <b>核对参考答案：</b>
+                  <MathText text={correctAns} />
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div>
+          <label className="text-xs font-bold text-ink-secondary">知识点标签（逗号分隔，用于匹配教辅变式）</label>
+          <input value={kps} onChange={(e) => setKps(e.target.value)} className="input mt-1" />
+        </div>
+
+        {/* 客观错因：固定标签 + 老师自定义标签 */}
+        <div className="rounded-xl border border-border-light p-3 space-y-2">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <span className="text-xs font-bold text-ink-primary">
+              客观错因标签（老师可点选或新增自定义标签）
+            </span>
+            <span className="text-[11px] text-ink-muted">已选 {tags.length} 个</span>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {fixedTags.map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => toggleTag(t)}
+                className={`px-2.5 py-1 rounded-full text-xs font-semibold border transition ${
+                  tags.includes(t)
+                    ? 'bg-amber-100 border-amber-400 text-amber-900'
+                    : 'bg-white border-border-light text-ink-muted hover:border-slate-300'
+                }`}
+              >
+                {t}
+              </button>
+            ))}
+            {allCustomTags.map((t) => (
+              <span
+                key={t}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold border transition ${
+                  tags.includes(t)
+                    ? 'bg-purple-100 border-purple-400 text-purple-900'
+                    : 'bg-purple-50/50 border-purple-200 text-purple-700'
+                }`}
+              >
+                <button type="button" onClick={() => toggleTag(t)}>
+                  {t}
+                </button>
+                {customTags.includes(t) && (
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveCustomTag(t)}
+                    title="删除该自定义标签"
+                    className="hover:text-rose-600"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </span>
+            ))}
+          </div>
+
+          <div className="flex gap-2 pt-1">
+            <input
+              value={newTag}
+              onChange={(e) => setNewTag(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleAddCustomTag();
+                }
+              }}
+              placeholder="输入自定义客观错因标签（如：化学史人物混淆）"
+              className="input text-xs py-1.5"
+            />
+            <button type="button" onClick={handleAddCustomTag} className="btn btn-soft text-xs py-1.5 whitespace-nowrap">
+              <Plus className="w-3.5 h-3.5" /> 添加标签
+            </button>
+          </div>
+        </div>
+
+        {/* 主观错因（AI 评判，根据选项错误推理学生错因） */}
+        <div className="rounded-xl border border-blue-200/80 bg-blue-50/30 p-3 space-y-2.5">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <span className="text-xs font-bold text-brand">
+              主观错因（AI 评判 · 根据错选选项或过程推理思维误区）
+            </span>
+            <button
+              type="button"
+              onClick={handleReanalyze}
+              disabled={reanalyzing}
+              className="btn btn-outline text-[11px] py-1 px-2.5"
+            >
+              <RefreshCw className={`w-3 h-3 ${reanalyzing ? 'animate-spin' : ''}`} />
+              {reanalyzing ? 'AI 重判中…' : 'AI 重新评判'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="space-y-1">
+              <label className="text-[11px] font-bold text-ink-secondary">错因诊断（AI 推理 / 可人工微调）</label>
+              <div className="text-xs text-ink-primary bg-white rounded-xl border border-border-light p-2.5 leading-relaxed">
+                <MathText text={analysis} />
+              </div>
+              <AutoTextarea
+                value={analysis}
+                onChange={(e) => setAnalysis(e.target.value)}
+                minRows={2}
+                className="input text-xs"
+                placeholder="编辑主观错因诊断"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] font-bold text-ink-secondary">课堂讲解提示（已渲染公式）</label>
+              <div className="text-xs text-ink-primary bg-white rounded-xl border border-border-light p-2.5 leading-relaxed">
+                <MathText text={tip || '暂无讲解提示'} />
+              </div>
+              <AutoTextarea
+                value={tip}
+                onChange={(e) => setTip(e.target.value)}
+                minRows={2}
+                className="input text-xs"
+                placeholder="编辑课堂讲解提示"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <div className="text-[11px] text-ink-muted">
+            {item.engine && (
+              <span>
+                算力：<b className="font-mono text-ink-secondary">{item.model_name || item.engine}</b>
+                {item.duration_ms ? ` · ${(item.duration_ms / 1000).toFixed(1)}s` : ''}
+                {item.tokens_used ? ` · ${item.tokens_used.toLocaleString()} tokens` : ''}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button onClick={onExportQcard} className="btn btn-soft text-xs">
+              <FileCode2 className="w-3.5 h-3.5" /> 转题卡
+            </button>
+            <button onClick={() => save(false)} className="btn btn-outline text-xs">
+              保存修改
+            </button>
+            <button onClick={() => save(true)} className="btn btn-primary text-xs">
+              确认无误
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

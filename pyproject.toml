@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wrong-question-h5"
+version = "0.2.0"
+description = "三端错题周集 H5、举一反三讲义排版与 WorkBuddy MCP 工作台"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn>=0.30",
+  "python-multipart>=0.0.9",
+  "pymupdf>=1.24",
+  "pillow>=10.0",
+  "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+mineru = ["mineru>=4.3.0"]
+
+[project.scripts]
+wqh-server = "app.__main__:main"
+wqh-mcp = "app.mcp_server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["backend/app"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"frontend/dist" = "app/assets/frontend_dist"
