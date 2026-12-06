@@ -18,7 +18,7 @@
 
 ## 一键在本地打开使用（Windows & macOS 通用）
 
-> 你不需要自己安装 Node.js 或手动配置 Python，脚本会自动安装 `uv` 与独立 Python 3.12 环境。
+> 你不需要自己安装 Node.js 或手动配置 Python，脚本会自动安装 `uv` 与独立 Python 3.12 环境。完整图文步骤与常见问题请看 **[安装与使用指南（INSTALL.md）](INSTALL.md)**。
 
 ### 方式 1：让 WorkBuddy 一句话帮你部署并操作（推荐）
 
