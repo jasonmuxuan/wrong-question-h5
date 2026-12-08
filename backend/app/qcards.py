@@ -599,12 +599,29 @@ def _book_q_to_card(
     )
 
 
+def _format_pages_spec(pages: list[int]) -> str:
+    nums = sorted({int(p) for p in pages if int(p) > 0})
+    if not nums:
+        return ""
+    ranges: list[str] = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else str(start))
+            start = prev = n
+    ranges.append(f"{start}-{prev}" if start != prev else str(start))
+    return ", ".join(ranges)
+
+
 def _collect_source_context(
     *,
     source_type: str,
     cycle_id: int | None = None,
     wrong_item_ids: list[int] | None = None,
     book_id: int | None = None,
+    book_pages: list[int] | None = None,
     book_question_ids: list[int] | None = None,
     handout_id: int | None = None,
     handout_scope: str = "wrong_and_variants",
@@ -647,10 +664,17 @@ def _collect_source_context(
             sample_texts.append(f"{w.get('stem_text') or ''} {' '.join(w.get('knowledge_points') or [])}")
 
     elif source_type == "book_questions":
+        clean_pages = sorted({int(p) for p in (book_pages or []) if int(p) > 0})
         if book_question_ids:
             book_rows = db.q(
                 f"SELECT * FROM book_questions WHERE id IN ({','.join('?' * len(book_question_ids))}) ORDER BY book_id, pdf_page, id",
                 *[int(x) for x in book_question_ids],
+            )
+        elif book_id is not None and clean_pages:
+            book_rows = db.q(
+                f"SELECT * FROM book_questions WHERE book_id=? AND pdf_page IN ({','.join('?' * len(clean_pages))}) ORDER BY pdf_page, id",
+                int(book_id),
+                *clean_pages,
             )
         elif book_id is not None:
             book_rows = db.q("SELECT * FROM book_questions WHERE book_id=? ORDER BY pdf_page, id", int(book_id))
@@ -663,7 +687,12 @@ def _collect_source_context(
         inferred_subject = first_book.get("subject") or ""
         inferred_grade = first_book.get("grade") or ""
         inferred_source = first_book.get("title") or ""
-        default_paper = f"{inferred_source or '教辅题库'} · 精选拆题题卡"
+        page_label = _format_pages_spec(clean_pages).replace(", ", "_")
+        default_paper = (
+            f"{inferred_source or '教辅题库'} · P{page_label} 题卡"
+            if clean_pages
+            else f"{inferred_source or '教辅题库'} · 精选拆题题卡"
+        )
         for bq in book_rows[:8]:
             sample_texts.append(f"{bq.get('stem_text') or ''} {' '.join(bq.get('knowledge_points') or [])}")
 
@@ -742,6 +771,7 @@ def convert_to_qcards(
     cycle_id: int | None = None,
     wrong_item_ids: list[int] | None = None,
     book_id: int | None = None,
+    book_pages: list[int] | None = None,
     book_question_ids: list[int] | None = None,
     handout_id: int | None = None,
     handout_scope: str = "wrong_and_variants",
@@ -757,6 +787,7 @@ def convert_to_qcards(
         cycle_id=cycle_id,
         wrong_item_ids=wrong_item_ids,
         book_id=book_id,
+        book_pages=book_pages,
         book_question_ids=book_question_ids,
         handout_id=handout_id,
         handout_scope=handout_scope,
@@ -977,6 +1008,7 @@ def enrich_qcards(
     cycle_id: int | None = None,
     wrong_item_ids: list[int] | None = None,
     book_id: int | None = None,
+    book_pages: list[int] | None = None,
     book_question_ids: list[int] | None = None,
     handout_id: int | None = None,
     handout_scope: str = "wrong_and_variants",
@@ -994,6 +1026,7 @@ def enrich_qcards(
         cycle_id=cycle_id,
         wrong_item_ids=wrong_item_ids,
         book_id=book_id,
+        book_pages=book_pages,
         book_question_ids=book_question_ids,
         handout_id=handout_id,
         handout_scope=handout_scope,
@@ -1238,6 +1271,7 @@ def make_source_key(
     cycle_id: int | None = None,
     wrong_item_ids: list[int] | None = None,
     book_id: int | None = None,
+    book_pages: list[int] | None = None,
     book_question_ids: list[int] | None = None,
     handout_id: int | None = None,
     handout_scope: str = "wrong_and_variants",
@@ -1252,6 +1286,9 @@ def make_source_key(
     if source_type == "book_questions":
         if book_question_ids:
             return "book_questions:ids:" + ",".join(str(int(x)) for x in sorted(book_question_ids))
+        if book_id is not None and book_pages:
+            spec = _format_pages_spec(book_pages).replace(" ", "")
+            return f"book_questions:book:{int(book_id)}:pages:{spec}"
         if book_id is not None:
             return f"book_questions:book:{int(book_id)}"
         return "book_questions:all"

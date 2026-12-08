@@ -48,7 +48,7 @@ def item_out(it: dict) -> dict:
     cands = []
     for c in it.get("candidates") or []:
         r = db.q1(
-            "SELECT b.id, b.label, b.pdf_page, b.stem_text, k.title book_title FROM book_questions b "
+            "SELECT b.id, b.book_id, b.label, b.pdf_page, b.stem_text, k.title book_title FROM book_questions b "
             "LEFT JOIN books k ON k.id=b.book_id WHERE b.id=?",
             c["id"],
         )
@@ -68,8 +68,20 @@ def handout_out(h: dict, with_items: bool = True) -> dict:
     its = db.q("SELECT * FROM handout_items WHERE handout_id=? ORDER BY sort_key, id", h["id"])
     cyc = db.q1("SELECT title FROM cycles WHERE id=?", h["cycle_id"]) if h.get("cycle_id") else None
     cls = db.q1("SELECT name FROM classes WHERE id=?", h["class_id"]) if h.get("class_id") else None
+    book_ids = [int(x) for x in (h.get("book_ids") or [])]
+    bound_books: list[dict] = []
+    if book_ids:
+        rows = {
+            r["id"]: r
+            for r in db.q(f"SELECT id, title, subject FROM books WHERE id IN ({','.join('?' * len(book_ids))})", *book_ids)
+        }
+        bound_books = [rows[bid] for bid in book_ids if bid in rows]
     out = {
         **h,
+        "book_ids": book_ids,
+        "books": bound_books,
+        "match_strategy": h.get("match_strategy") or "best",
+        "match_threshold": h.get("match_threshold"),
         "include_original": bool(h.get("include_original", 1)),
         "include_error_analysis": bool(h.get("include_error_analysis", 1)),
         "cycle_title": cyc["title"] if cyc else "",
@@ -81,11 +93,73 @@ def handout_out(h: dict, with_items: bool = True) -> dict:
     return out
 
 
+def _resolve_match_config(body: dict, cyc: dict | None, fallback_books: list[int] | None = None) -> tuple[list[int], str, float]:
+    if "book_ids" in body and body["book_ids"] is not None:
+        book_ids = list(dict.fromkeys(int(x) for x in body["book_ids"]))
+    elif fallback_books is not None:
+        book_ids = list(dict.fromkeys(int(x) for x in fallback_books))
+    elif cyc and cyc.get("book_ids"):
+        book_ids = list(dict.fromkeys(int(x) for x in cyc["book_ids"]))
+    else:
+        book_ids = [int(b["id"]) for b in db.q("SELECT id FROM books ORDER BY id DESC")]
+    strategy = str(body.get("match_strategy") or "best")
+    if strategy not in ("best", "priority", "balanced"):
+        strategy = "best"
+    th = float(body["match_threshold"]) if body.get("match_threshold") is not None else float(load_settings().get("match_threshold", 0.30))
+    return book_ids, strategy, th
+
+
+def _match_wrong_item(
+    w: dict,
+    book_ids: list[int],
+    strategy: str,
+    th: float,
+    used_bq: set[int],
+    book_usage: dict[int, int],
+) -> dict:
+    if not book_ids:
+        return {
+            "origin": "original_only",
+            "book_question_id": None,
+            "match_score": 0.0,
+            "match_reason": "未选择匹配教辅，暂保留原错题重练（可手动搜题或 AI 生成变式）",
+            "candidates": [],
+        }
+    cands = matching.rank_candidates(
+        w,
+        book_ids=book_ids,
+        exclude=used_bq,
+        top=6,
+        strategy=strategy,
+        threshold=th,
+        book_usage=book_usage,
+    )
+    if cands and cands[0]["score"] >= th:
+        top_id = cands[0]["id"]
+        used_bq.add(top_id)
+        top_bid = cands[0].get("book_id")
+        if top_bid:
+            book_usage[int(top_bid)] = book_usage.get(int(top_bid), 0) + 1
+        return {
+            "origin": "book_match",
+            "book_question_id": top_id,
+            "match_score": cands[0]["score"],
+            "match_reason": f"知识点/题干匹配度 {int(cands[0]['score'] * 100)}%",
+            "candidates": cands,
+        }
+    return {
+        "origin": "original_only",
+        "book_question_id": None,
+        "match_score": cands[0]["score"] if cands else 0.0,
+        "match_reason": "教辅库暂无高匹配变式题，暂保留原错题重练（可手动搜题或 AI 生成变式）",
+        "candidates": cands,
+    }
+
+
 @router.post("/handouts/compose")
 def compose_handout(body: dict = Body(...)):
     cycle_id = body.get("cycle_id")
     wrong_ids = [int(x) for x in (body.get("wrong_item_ids") or [])]
-    book_ids = [int(x) for x in (body.get("book_ids") or [])] or None
     if wrong_ids:
         wrongs = db.q(
             f"SELECT * FROM wrong_items WHERE id IN ({','.join('?' * len(wrong_ids))}) ORDER BY id",
@@ -100,6 +174,10 @@ def compose_handout(body: dict = Body(...)):
         raise HTTPException(400, "当前没有已结构化的错题，请先完成错题结构化")
 
     cyc = db.q1("SELECT * FROM cycles WHERE id=?", wrongs[0]["cycle_id"]) if wrongs else None
+    book_ids, strategy, th = _resolve_match_config(body, cyc)
+    if cyc and body.get("save_cycle_books", True) and "book_ids" in body and body["book_ids"] is not None:
+        db.update("cycles", cyc["id"], {"book_ids": book_ids})
+
     title = str(body.get("title") or f"{(cyc or {}).get('title') or '本周'} · 错题精讲与举一反三").strip()
     subtitle = str(body.get("subtitle") or "先复盘错因，再做同类变式巩固").strip()
     hid = db.insert(
@@ -112,42 +190,73 @@ def compose_handout(body: dict = Body(...)):
             "group_mode": str(body.get("group_mode") or "by_knowledge"),
             "include_original": int(bool(body.get("include_original", True))),
             "include_error_analysis": int(bool(body.get("include_error_analysis", True))),
+            "book_ids": book_ids,
+            "match_strategy": strategy,
+            "match_threshold": th,
             "status": "draft",
             "created_at": db.now(),
             "updated_at": db.now(),
         },
     )
 
-    th = float(load_settings().get("match_threshold", 0.30))
     used_bq: set[int] = set()
+    book_usage: dict[int, int] = {}
     for idx, w in enumerate(wrongs, 1):
-        cands = matching.rank_candidates(w, book_ids=book_ids, exclude=used_bq, top=6)
-        if cands and cands[0]["score"] >= th:
-            top_id = cands[0]["id"]
-            used_bq.add(top_id)
-            origin = "book_match"
-            bq_id = top_id
-            score = cands[0]["score"]
-            reason = f"知识点/题干匹配度 {int(score * 100)}%"
-        else:
-            origin = "original_only"
-            bq_id = None
-            score = cands[0]["score"] if cands else 0.0
-            reason = "教辅库暂无高匹配变式题，暂保留原错题重练（可手动搜题或 AI 生成变式）"
+        m = _match_wrong_item(w, book_ids, strategy, th, used_bq, book_usage)
         db.insert(
             "handout_items",
             {
                 "handout_id": hid,
                 "wrong_item_id": w["id"],
                 "sort_key": idx,
-                "origin": origin,
-                "book_question_id": bq_id,
-                "match_score": score,
-                "match_reason": reason,
-                "candidates": cands,
                 "included": 1,
+                **m,
             },
         )
+    return handout_out(_handout(hid))
+
+
+@router.post("/handouts/{hid}/rematch")
+def rematch_handout(hid: int, body: dict = Body(default={})):
+    h = _handout(hid)
+    cyc = db.q1("SELECT * FROM cycles WHERE id=?", h["cycle_id"]) if h.get("cycle_id") else None
+    fallback_books = h.get("book_ids") if "book_ids" not in body else None
+    merged_body = {
+        **body,
+        "match_strategy": body.get("match_strategy") or h.get("match_strategy") or "best",
+        "match_threshold": body["match_threshold"] if "match_threshold" in body else h.get("match_threshold"),
+    }
+    book_ids, strategy, th = _resolve_match_config(merged_body, cyc, fallback_books=fallback_books)
+    if cyc and body.get("save_cycle_books", True) and "book_ids" in body and body["book_ids"] is not None:
+        db.update("cycles", cyc["id"], {"book_ids": book_ids})
+
+    preserve_manual = body.get("preserve_manual", True) is not False
+    its = db.q("SELECT * FROM handout_items WHERE handout_id=? ORDER BY sort_key, id", hid)
+    used_bq: set[int] = set()
+    book_usage: dict[int, int] = {}
+    if preserve_manual:
+        for it in its:
+            if it.get("origin") in ("manual_search", "ai_variant") and it.get("book_question_id"):
+                bq_id = int(it["book_question_id"])
+                used_bq.add(bq_id)
+                bq = db.q1("SELECT book_id FROM book_questions WHERE id=?", bq_id)
+                if bq:
+                    book_usage[int(bq["book_id"])] = book_usage.get(int(bq["book_id"]), 0) + 1
+
+    for it in its:
+        if preserve_manual and it.get("origin") in ("manual_search", "ai_variant"):
+            continue
+        w = db.q1("SELECT * FROM wrong_items WHERE id=?", it["wrong_item_id"]) if it.get("wrong_item_id") else None
+        if not w:
+            continue
+        m = _match_wrong_item(w, book_ids, strategy, th, used_bq, book_usage)
+        db.update("handout_items", it["id"], m)
+
+    db.update(
+        "handouts",
+        hid,
+        {"book_ids": book_ids, "match_strategy": strategy, "match_threshold": th, "updated_at": db.now()},
+    )
     return handout_out(_handout(hid))
 
 

@@ -18,6 +18,8 @@ JSON_FIELDS = {
     "result",
     "candidates",
     "custom_options",
+    "book_ids",
+    "pages_json",
 }
 
 SCHEMA = """
@@ -49,6 +51,7 @@ CREATE TABLE IF NOT EXISTS cycles(
   end_date TEXT DEFAULT '',
   trigger_at TEXT DEFAULT '',
   auto_trigger INTEGER DEFAULT 1,
+  book_ids TEXT DEFAULT '[]',
   status TEXT DEFAULT 'collecting',
   last_summarized_at TEXT,
   created_at TEXT
@@ -182,6 +185,18 @@ CREATE TABLE IF NOT EXISTS book_pages(
   updated_at TEXT,
   UNIQUE(book_id, pdf_page)
 );
+CREATE TABLE IF NOT EXISTS book_parse_batches(
+  id INTEGER PRIMARY KEY,
+  book_id INTEGER NOT NULL,
+  pages_spec TEXT DEFAULT '',
+  pages_json TEXT DEFAULT '[]',
+  page_count INTEGER DEFAULT 0,
+  question_count INTEGER DEFAULT 0,
+  engine TEXT DEFAULT '',
+  model_name TEXT DEFAULT '',
+  created_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_parse_batches_book ON book_parse_batches(book_id, id DESC);
 CREATE TABLE IF NOT EXISTS book_questions(
   id INTEGER PRIMARY KEY,
   book_id INTEGER NOT NULL,
@@ -215,6 +230,9 @@ CREATE TABLE IF NOT EXISTS handouts(
   group_mode TEXT DEFAULT 'by_knowledge',
   include_original INTEGER DEFAULT 1,
   include_error_analysis INTEGER DEFAULT 1,
+  book_ids TEXT DEFAULT '[]',
+  match_strategy TEXT DEFAULT 'best',
+  match_threshold REAL,
   setter_report_json TEXT DEFAULT '',
   status TEXT DEFAULT 'draft',
   created_at TEXT,
@@ -330,6 +348,10 @@ MIGRATIONS = [
     ("wrong_items", "duration_ms", "INTEGER DEFAULT 0"),
     ("wrong_items", "tokens_used", "INTEGER DEFAULT 0"),
     ("handouts", "setter_report_json", "TEXT DEFAULT ''"),
+    ("cycles", "book_ids", "TEXT DEFAULT '[]'"),
+    ("handouts", "book_ids", "TEXT DEFAULT '[]'"),
+    ("handouts", "match_strategy", "TEXT DEFAULT 'best'"),
+    ("handouts", "match_threshold", "REAL"),
 ]
 
 

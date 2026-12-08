@@ -10,6 +10,7 @@ export interface QCardExportTarget {
   cycle_id?: number;
   wrong_item_ids?: number[];
   book_id?: number;
+  book_pages?: number[];
   book_question_ids?: number[];
   handout_id?: number;
   handout_scope?: 'wrong_and_variants' | 'variants_only' | 'wrong_only';
@@ -128,6 +129,7 @@ export function QCardExportModal({
       cycle_id: target.cycle_id,
       wrong_item_ids: target.wrong_item_ids,
       book_id: target.book_id,
+      book_pages: target.book_pages,
       book_question_ids: target.book_question_ids,
       handout_id: target.handout_id,
       handout_scope: target.source_type === 'handout' ? scope : undefined,
@@ -172,6 +174,7 @@ export function QCardExportModal({
         cycle_id: target.cycle_id,
         wrong_item_ids: target.wrong_item_ids,
         book_id: target.book_id,
+        book_pages: target.book_pages,
         book_question_ids: target.book_question_ids,
         handout_id: target.handout_id,
         handout_scope: nextScope,
@@ -198,6 +201,7 @@ export function QCardExportModal({
         cycle_id: target.cycle_id,
         wrong_item_ids: target.wrong_item_ids,
         book_id: target.book_id,
+        book_pages: target.book_pages,
         book_question_ids: target.book_question_ids,
         handout_id: target.handout_id,
         handout_scope: target.source_type === 'handout' ? handoutScope : undefined,
@@ -223,6 +227,7 @@ export function QCardExportModal({
         cycle_id: target.cycle_id,
         wrong_item_ids: target.wrong_item_ids,
         book_id: target.book_id,
+        book_pages: target.book_pages,
         book_question_ids: target.book_question_ids,
         handout_id: target.handout_id,
         handout_scope: target.source_type === 'handout' ? handoutScope : undefined,

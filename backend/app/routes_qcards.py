@@ -12,11 +12,20 @@ router = APIRouter(prefix="/api/qcards")
 
 
 def _extract_scope_kwargs(body: dict) -> dict:
+    raw_pages = body.get("book_pages")
+    parsed_pages: list[int] | None = None
+    if isinstance(raw_pages, list) and raw_pages:
+        parsed_pages = sorted({int(x) for x in raw_pages if str(x).isdigit() and int(x) > 0}) or None
+    elif isinstance(raw_pages, str) and raw_pages.strip():
+        from .routes_books import _expand_pages
+
+        parsed_pages = _expand_pages(raw_pages.strip(), 999999) or None
     return {
         "source_type": str(body.get("source_type") or "").strip(),
         "cycle_id": int(body["cycle_id"]) if body.get("cycle_id") is not None else None,
         "wrong_item_ids": [int(x) for x in body["wrong_item_ids"]] if body.get("wrong_item_ids") else None,
         "book_id": int(body["book_id"]) if body.get("book_id") is not None else None,
+        "book_pages": parsed_pages,
         "book_question_ids": [int(x) for x in body["book_question_ids"]] if body.get("book_question_ids") else None,
         "handout_id": int(body["handout_id"]) if body.get("handout_id") is not None else None,
         "handout_scope": str(body.get("handout_scope") or "wrong_and_variants"),

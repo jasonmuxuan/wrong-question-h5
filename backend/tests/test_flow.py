@@ -222,6 +222,7 @@ def test_local_cli_discovery_and_autoconnect():
     assert [e["name"] for e in body["engines"]] == [
         "mock",
         "docling",
+        "tiku_agent",
         "codex_cli",
         "antigravity_cli",
         "mineru_cloud",
@@ -230,3 +231,199 @@ def test_local_cli_discovery_and_autoconnect():
         "openai_compat",
     ]
 
+
+
+def test_tiku_autoconnect_validation_and_recovery(monkeypatch):
+    from app import routes_system
+    from app.config import public_settings
+    base = {"codex_cli": {"installed": False}, "antigravity_cli": {"installed": False},
+            "tiku_agent": {"installed": True, "binary": "/usr/bin/pi", "note": "",
+                           "detected_model": "test/vision",
+                           "available_models": [{"id": "test/vision", "images": True},
+                                                {"id": "test/text", "images": False}]}}
+    import copy
+    monkeypatch.setattr(routes_system, "discover_local_cli_engines", lambda **kw: copy.deepcopy(base))
+    r = client.post("/api/engines/local-autoconnect", json={"set_default": "tiku_agent", "tiku_model": "test/vision"})
+    assert r.status_code == 200
+    assert r.json()["settings"]["default_cut_engine"] == "tiku_agent"
+    assert r.json()["settings"]["default_parse_engine"] == "tiku_agent"
+    for model in ("test/text", "missing/model"):
+        r = client.post("/api/engines/local-autoconnect", json={"set_default": "tiku_agent", "tiku_model": model})
+        assert r.status_code == 400
+        assert public_settings()["engines"]["tiku_agent"]["model"] == "test/vision"
+    client.put("/api/settings", json={"engines": {"tiku_agent": {"model": "removed/model"}}})
+    r = client.post("/api/engines/local-autoconnect", json={})
+    assert r.status_code == 200
+    assert r.json()["settings"]["engines"]["tiku_agent"]["model"] == "removed/model"
+    assert "不可用" in r.json()["discovery"]["tiku_agent"]["note"]
+    r = client.post("/api/engines/local-autoconnect", json={"set_default": "codex_cli"})
+    assert r.status_code == 200
+    base["tiku_agent"]["available_models"] = []
+    r = client.post("/api/engines/local-autoconnect", json={"set_default": "tiku_agent"})
+    assert r.status_code == 400
+
+
+def test_multibook_batch_parse_and_one_to_many_matching(tmp_path: Path):
+    client.put("/api/settings", json={"default_cut_engine": "mock", "default_parse_engine": "mock"})
+
+    # 1. 上传两本教辅并执行批量拆题（batch-parse）
+    pdf_a = pdfutil.make_test_pdf(
+        [["1. 已知二次根式 √(x-1) 有意义，求 x 的取值范围。", "2. 计算 √12 + √27 的结果。"]],
+        tmp_path / "book_a.pdf",
+    )
+    pdf_b = pdfutil.make_test_pdf(
+        [["1. 化学变化与物理变化的本质区别是是否有新物质生成。", "2. 二氧化碳能使澄清石灰水变浑浊。"]],
+        tmp_path / "book_b.pdf",
+    )
+    with open(pdf_a, "rb") as fa:
+        ba = client.post("/api/books", files={"file": ("book_a.pdf", fa, "application/pdf")}, data={"title": "数学主书", "subject": "数学"}).json()
+    with open(pdf_b, "rb") as fb:
+        bb = client.post("/api/books", files={"file": ("book_b.pdf", fb, "application/pdf")}, data={"title": "化学辅书", "subject": "化学"}).json()
+
+    bp = client.post(
+        "/api/books/batch-parse",
+        json={"book_ids": [ba["id"], bb["id"]], "all": True, "engine": "mock", "async": False},
+    )
+    assert bp.status_code == 200
+    bp_j = bp.json()
+    assert bp_j["books"] == 2
+    assert bp_j["pages"] == 2
+    assert bp_j["questions"] >= 4
+
+    # 联合检索两本教辅（book_ids 逗号筛选）
+    multi_q = client.get("/api/book-questions", params={"book_ids": f"{ba['id']},{bb['id']}"}).json()
+    assert multi_q["total"] >= 4
+    only_b = client.get("/api/book-questions", params={"book_ids": str(bb["id"])}).json()
+    assert only_b["total"] >= 2
+    assert all(it["book_id"] == bb["id"] for it in only_b["items"])
+
+    # 2. 创建作业周期，测试一对多教辅绑定 + 匹配机制（empty / priority / rematch）
+    cls = client.post("/api/classes", json={"name": "初三2班", "subject": "数学"}).json()
+    cyc = client.post("/api/cycles", json={"class_id": cls["id"], "title": "多教辅匹配测试周"}).json()
+    bind = client.patch(f"/api/cycles/{cyc['id']}", json={"book_ids": [bb["id"], ba["id"]]}).json()
+    assert bind["book_ids"] == [bb["id"], ba["id"]]
+
+    from app import db as app_db
+
+    w1_id = app_db.insert(
+        "wrong_items",
+        {
+            "cycle_id": cyc["id"],
+            "class_id": cls["id"],
+            "subject": "数学",
+            "stem_text": "已知二次根式 √(x-1) 在实数范围内有意义，求 x 的取值范围。",
+            "qtype": "解答题",
+            "knowledge_points": ["二次根式"],
+            "status": "confirmed",
+            "created_at": app_db.now(),
+        },
+    )
+    w2_id = app_db.insert(
+        "wrong_items",
+        {
+            "cycle_id": cyc["id"],
+            "class_id": cls["id"],
+            "subject": "数学",
+            "stem_text": "计算 √12 + √27 的结果。",
+            "qtype": "解答题",
+            "knowledge_points": ["二次根式"],
+            "status": "confirmed",
+            "created_at": app_db.now(),
+        },
+    )
+
+    # 显式传 book_ids: [] 时，不应匹配任何教辅，全部走原题重练
+    h_empty = client.post(
+        "/api/handouts/compose",
+        json={"cycle_id": cyc["id"], "book_ids": [], "save_cycle_books": False},
+    ).json()
+    assert h_empty["book_ids"] == []
+    assert all(it["origin"] == "original_only" for it in h_empty["items"])
+
+    # 绑定多本教辅并按顺位优先匹配（priority）
+    h_multi = client.post(
+        "/api/handouts/compose",
+        json={
+            "cycle_id": cyc["id"],
+            "book_ids": [ba["id"], bb["id"]],
+            "match_strategy": "priority",
+            "match_threshold": 0.15,
+        },
+    ).json()
+    assert h_multi["book_ids"] == [ba["id"], bb["id"]]
+    assert [b["id"] for b in h_multi["books"]] == [ba["id"], bb["id"]]
+    assert h_multi["match_strategy"] == "priority"
+    assert any(it["origin"] == "book_match" for it in h_multi["items"])
+
+    # 手动锁定第1题为原题重练/AI变式后，重新匹配只重配未手动锁定项
+    it0 = h_multi["items"][0]
+    it1 = h_multi["items"][1]
+    assert it0["wrong_item_id"] in (w1_id, w2_id)
+    client.patch(f"/api/handout-items/{it0['id']}", json={"action": "ai_variant", "apply": True})
+    rematched = client.post(
+        f"/api/handouts/{h_multi['id']}/rematch",
+        json={
+            "book_ids": [bb["id"]],
+            "match_strategy": "balanced",
+            "match_threshold": 0.45,
+            "preserve_manual": True,
+        },
+    ).json()
+    assert rematched["book_ids"] == [bb["id"]]
+    assert rematched["match_strategy"] == "balanced"
+    rm_items = {x["id"]: x for x in rematched["items"]}
+    assert rm_items[it0["id"]]["origin"] == "ai_variant"
+    assert rm_items[it1["id"]]["book_question_id"] is None or rm_items[it1["id"]]["book_question"]["book_id"] == bb["id"]
+
+
+def test_book_parse_batches_page_filter_and_qcards_range(tmp_path: Path):
+    client.put("/api/settings", json={"default_cut_engine": "mock", "default_parse_engine": "mock"})
+    pdf_multi = pdfutil.make_test_pdf(
+        [
+            ["1. 第1页第一题：二次根式基本概念。"],
+            ["2. 第2页第二题：氧气实验室制取方法。"],
+            ["3. 第3页第三题：二氧化碳检验反应方程式。"],
+        ],
+        tmp_path / "book_3p.pdf",
+    )
+    with open(pdf_multi, "rb") as f:
+        bk = client.post("/api/books", files={"file": ("book_3p.pdf", f, "application/pdf")}, data={"title": "三页分批拆题书", "subject": "化学"}).json()
+
+    p1 = client.post(f"/api/books/{bk['id']}/parse", json={"pages": "1", "engine": "mock"}).json()
+    assert p1["pages"] == 1
+    p23 = client.post(f"/api/books/{bk['id']}/parse", json={"pages": "2-3", "engine": "mock"}).json()
+    assert p23["pages"] == 2
+
+    batches_res = client.get(f"/api/books/{bk['id']}/parse-batches")
+    assert batches_res.status_code == 200
+    b_data = batches_res.json()
+    specs = [b["pages_spec"] for b in b_data["batches"]]
+    assert "1" in specs and "2-3" in specs
+    assert len(b_data["parsed_pages"]) == 3
+
+    q_p23 = client.get("/api/book-questions", params={"book_id": bk["id"], "pages": "2-3"}).json()
+    assert q_p23["total"] >= 2
+    assert all(it["pdf_page"] in (2, 3) for it in q_p23["items"])
+
+    q_p1 = client.get("/api/book-questions", params={"book_id": bk["id"], "pages": "1"}).json()
+    assert q_p1["total"] >= 1
+    assert all(it["pdf_page"] == 1 for it in q_p1["items"])
+
+    # 按指定页码范围导出 QCard（不同页码范围生成独立 source_key，不互相覆盖）
+    qc_23 = client.post(
+        "/api/qcards/lookup",
+        json={"source_type": "book_questions", "book_id": bk["id"], "book_pages": [2, 3], "auto_create": True},
+    )
+    assert qc_23.status_code == 200
+    j23 = qc_23.json()
+    assert j23["source_key"] == f"book_questions:book:{bk['id']}:pages:2-3"
+    assert j23["latest"]["count"] == q_p23["total"]
+
+    qc_1 = client.post(
+        "/api/qcards/lookup",
+        json={"source_type": "book_questions", "book_id": bk["id"], "book_pages": [1], "auto_create": True},
+    )
+    assert qc_1.status_code == 200
+    j1 = qc_1.json()
+    assert j1["source_key"] == f"book_questions:book:{bk['id']}:pages:1"
+    assert j1["latest"]["count"] == q_p1["total"]

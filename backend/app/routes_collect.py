@@ -56,7 +56,13 @@ def cycle_out(c: dict) -> dict:
              (SELECT COUNT(*) FROM wrong_items WHERE cycle_id=?) wrong_items_count""",
         *([c["id"]] * 6),
     )
-    return {**c, "class_name": cls.get("name", ""), "grade": cls.get("grade", ""), "counts": counts}
+    return {
+        **c,
+        "book_ids": [int(x) for x in (c.get("book_ids") or [])],
+        "class_name": cls.get("name", ""),
+        "grade": cls.get("grade", ""),
+        "counts": counts,
+    }
 
 
 def cut_out(c: dict) -> dict:
@@ -206,6 +212,7 @@ def create_cycle(body: dict = Body(...)):
             "end_date": str(body.get("end_date") or (monday + timedelta(days=6)).isoformat()),
             "trigger_at": str(body.get("trigger_at") or f"{friday.isoformat()}T{cls.get('schedule_time') or '20:00'}"),
             "auto_trigger": int(bool(body.get("auto_trigger", True))),
+            "book_ids": [int(x) for x in (body.get("book_ids") or [])],
             "status": "collecting",
             "created_at": db.now(),
         },
@@ -221,10 +228,12 @@ def get_cycle(cyc_id: int):
 @router.patch("/cycles/{cyc_id}")
 def update_cycle(cyc_id: int, body: dict = Body(...)):
     _cycle(cyc_id)
-    allowed = {"title", "subject", "start_date", "end_date", "trigger_at", "auto_trigger", "status"}
+    allowed = {"title", "subject", "start_date", "end_date", "trigger_at", "auto_trigger", "status", "book_ids"}
     patch = {k: v for k, v in body.items() if k in allowed}
     if "auto_trigger" in patch:
         patch["auto_trigger"] = int(bool(patch["auto_trigger"]))
+    if "book_ids" in patch:
+        patch["book_ids"] = list(dict.fromkeys(int(x) for x in (patch["book_ids"] or [])))
     db.update("cycles", cyc_id, patch)
     return cycle_out(_cycle(cyc_id))
 

@@ -6,6 +6,13 @@ import { AutoTextarea } from '../components/AutoTextarea';
 import type { EngineInfo } from '../api/types';
 
 interface LocalDiscovery {
+  tiku_agent: {
+    installed: boolean;
+    binary: string;
+    detected_model: string;
+    available_models: Array<{ id: string; images: boolean }>;
+    note: string;
+  };
   codex_cli: {
     installed: boolean;
     binary: string;
@@ -35,6 +42,7 @@ interface SettingsData {
     auto_cut: boolean;
   };
   engines: {
+    tiku_agent: { command: string; agent_dir: string; model: string; effort: string; timeout: number };
     codex_cli?: { command: string; model: string; reasoning_effort: string };
     antigravity_cli?: { command: string; model: string; effort: string };
     mineru_cloud: { api_token_set?: boolean; api_token_masked?: string; base_url: string; model_version: string };
@@ -110,6 +118,7 @@ export function SettingsPage() {
       match_threshold: Number(form.match_threshold),
       weekly_schedule: form.weekly_schedule,
       engines: {
+        tiku_agent: form.engines.tiku_agent,
         codex_cli: form.engines.codex_cli,
         antigravity_cli: form.engines.antigravity_cli,
         mineru_cloud: {
@@ -138,13 +147,17 @@ export function SettingsPage() {
     qc.invalidateQueries({ queryKey: ['engines'] });
   };
 
-  const handleAutoConnectLocal = async (setDefault?: 'codex_cli' | 'antigravity_cli') => {
+  const handleAutoConnectLocal = async (setDefault?: 'codex_cli' | 'antigravity_cli' | 'tiku_agent') => {
     setDiscovering(true);
     try {
       const res = await apiPost<{ settings: SettingsData; discovery: LocalDiscovery }>(
         '/api/engines/local-autoconnect',
         {
           refresh: true,
+          ...(setDefault === 'tiku_agent' ? {
+            tiku_model: form?.engines.tiku_agent?.model || undefined,
+            tiku_effort: form?.engines.tiku_agent?.effort || undefined,
+          } : {}),
           codex_model: form?.engines.codex_cli?.model || undefined,
           codex_effort: form?.engines.codex_cli?.reasoning_effort || undefined,
           antigravity_model: form?.engines.antigravity_cli?.model || undefined,
@@ -154,12 +167,13 @@ export function SettingsPage() {
       );
       setForm(res.settings);
       qc.setQueryData(['local-discovery'], res.discovery);
+      qc.setQueryData(['settings'], res.settings);
       qc.invalidateQueries({ queryKey: ['settings'] });
       qc.invalidateQueries({ queryKey: ['engines'] });
       toast(
         setDefault
-          ? `已读取本机算力并设为默认（${setDefault === 'codex_cli' ? '本地 Codex' : '本地 Antigravity'}）`
-          : '已自动读取本机 Codex 与 Antigravity 模型配置并连接',
+          ? `已读取本机算力并设为默认（${setDefault === 'tiku_agent' ? '本地题库 Agent' : setDefault === 'codex_cli' ? '本地 Codex' : '本地 Antigravity'}）`
+          : '已读取题库 Agent、Codex 与 Antigravity 的本机模型配置',
       );
     } finally {
       setDiscovering(false);
@@ -169,6 +183,10 @@ export function SettingsPage() {
   const runTest = async (name: string) => {
     setTestingName(name);
     try {
+      if (name === 'tiku_agent' && form) {
+        await apiPut('/api/settings', { engines: { tiku_agent: form.engines.tiku_agent } });
+        qc.invalidateQueries({ queryKey: ['engines'] });
+      }
       const res = await apiPost<{ ok: boolean; message: string }>(`/api/engines/${name}/test`);
       setTestResult((prev) => ({ ...prev, [name]: res }));
       qc.invalidateQueries({ queryKey: ['telemetry-summary'] });
@@ -262,6 +280,18 @@ export function SettingsPage() {
     }
   };
 
+  const defaultPowerLabel = (name: string) => {
+    const cut = settingsQ.data?.default_cut_engine === name;
+    const parse = settingsQ.data?.default_parse_engine === name;
+    if (cut && parse) return '当前正在使用算力';
+    if (cut) return '当前用于切题';
+    if (parse) return '当前用于结构化 / 教辅拆题';
+    return '设为默认算力';
+  };
+
+  const powerInUse = (name: string) =>
+    settingsQ.data?.default_cut_engine === name || settingsQ.data?.default_parse_engine === name;
+
   if (!form) return <div className="p-6 text-xs text-ink-muted">正在加载配置…</div>;
 
   return (
@@ -279,7 +309,7 @@ export function SettingsPage() {
               </span>
             </h1>
             <p className="text-xs text-ink-muted mt-0.5">
-              自动接入本机 Codex / Antigravity 算力，或配置 MinerU / 第三方视觉 API
+              自动接入本地题库 Agent / Codex / Antigravity 算力，或配置 MinerU / 第三方视觉 API
             </p>
           </div>
         </div>
@@ -416,7 +446,7 @@ export function SettingsPage() {
               <Terminal className="w-4 h-4 text-brand" /> 本机算力自动读取与连接（免填 API Key）
             </div>
             <div className="text-[11px] text-ink-muted mt-0.5">
-              自动读取本机已登录的 Codex CLI 与 Antigravity CLI (`agy`) 算力与模型列表
+              自动读取本地题库 Agent（pi）、Codex CLI 与 Antigravity CLI (`agy`) 的模型与登录配置
             </div>
           </div>
           <button
@@ -430,6 +460,50 @@ export function SettingsPage() {
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="rounded-xl border border-border-light bg-white p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-bold text-xs text-ink-primary">本地题库 Agent（pi）</div>
+              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                discoveryQ.data?.tiku_agent?.available_models.length ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>
+                {discoveryQ.isLoading ? '正在检测…' : discoveryQ.data?.tiku_agent?.available_models.length
+                  ? `已读取 ${discoveryQ.data.tiku_agent.available_models.length} 个模型` : '未就绪'}
+              </span>
+            </div>
+            <p className="text-[11px] text-ink-muted">复用题库 Agent 的登录与额度；测试连通会保存当前模型选择。</p>
+            {discoveryQ.data?.tiku_agent?.note && <p className="text-xs text-amber-700">{discoveryQ.data.tiku_agent.note}</p>}
+            {discoveryQ.isError && <p className="text-xs text-amber-700">读取失败，请刷新或重启服务。</p>}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <select aria-label="题库 Agent 模型" className="input text-xs min-w-0"
+                value={form.engines.tiku_agent.model}
+                onChange={(e) => setForm({ ...form, engines: { ...form.engines,
+                  tiku_agent: { ...form.engines.tiku_agent, model: e.target.value } } })}>
+                <option value="">请选择题库模型</option>
+                {form.engines.tiku_agent.model && !discoveryQ.data?.tiku_agent?.available_models.some(m => m.id === form.engines.tiku_agent.model) &&
+                  <option value={form.engines.tiku_agent.model}>{form.engines.tiku_agent.model}（待刷新确认）</option>}
+                {discoveryQ.data?.tiku_agent?.available_models.map(m => <option key={m.id} value={m.id} disabled={!m.images}>
+                  {m.id}{!m.images ? '（不支持图片）' : ''}
+                </option>)}
+              </select>
+              <select aria-label="题库 Agent 思考档位" className="input text-xs"
+                value={form.engines.tiku_agent.effort}
+                onChange={(e) => setForm({ ...form, engines: { ...form.engines,
+                  tiku_agent: { ...form.engines.tiku_agent, effort: e.target.value } } })}>
+                {['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(x => <option key={x} value={x}>思考：{x}</option>)}
+              </select>
+            </div>
+            <div className="flex gap-2">
+              <button onClick={() => handleAutoConnectLocal('tiku_agent')} disabled={discovering || testingName !== ''}
+                aria-pressed={powerInUse('tiku_agent')}
+                className={`btn text-xs py-1 px-2.5 flex-1 ${powerInUse('tiku_agent') ? 'btn-primary' : 'btn-soft'}`}>
+                {defaultPowerLabel('tiku_agent')}
+              </button>
+              <button onClick={() => runTest('tiku_agent')} disabled={testingName !== '' || discovering || !form.engines.tiku_agent.model}
+                className="btn btn-outline text-xs py-1 px-2.5">
+                <Wifi className="w-3.5 h-3.5" /> {testingName === 'tiku_agent' ? '测试中…' : '测试连通'}
+              </button>
+            </div>
+            {testResult.tiku_agent && <TestBadge res={testResult.tiku_agent} />}
+          </div>
           {/* 本地 Codex CLI */}
           <div className="rounded-xl border border-border-light bg-white p-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
@@ -507,9 +581,11 @@ export function SettingsPage() {
             <div className="flex gap-2">
               <button
                 onClick={() => handleAutoConnectLocal('codex_cli')}
-                className="btn btn-soft text-xs py-1 px-2.5 flex-1"
+                disabled={discovering || testingName !== ''}
+                aria-pressed={powerInUse('codex_cli')}
+                className={`btn text-xs py-1 px-2.5 flex-1 ${powerInUse('codex_cli') ? 'btn-primary' : 'btn-soft'}`}
               >
-                设为默认算力
+                {defaultPowerLabel('codex_cli')}
               </button>
               <button
                 onClick={() => runTest('codex_cli')}
@@ -600,9 +676,11 @@ export function SettingsPage() {
             <div className="flex gap-2">
               <button
                 onClick={() => handleAutoConnectLocal('antigravity_cli')}
-                className="btn btn-soft text-xs py-1 px-2.5 flex-1"
+                disabled={discovering || testingName !== ''}
+                aria-pressed={powerInUse('antigravity_cli')}
+                className={`btn text-xs py-1 px-2.5 flex-1 ${powerInUse('antigravity_cli') ? 'btn-primary' : 'btn-soft'}`}
               >
-                设为默认算力
+                {defaultPowerLabel('antigravity_cli')}
               </button>
               <button
                 onClick={() => runTest('antigravity_cli')}

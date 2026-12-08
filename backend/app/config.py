@@ -51,6 +51,11 @@ DEFAULT_SETTINGS: dict = {
         "docling": {
             "do_ocr": True,
         },
+        "tiku_agent": {
+            "command": str(Path.home() / ".local/bin/pi"),
+            "agent_dir": str(Path.home() / ".tikuagent/agent"),
+            "model": "", "effort": "medium", "timeout": 300,
+        },
         "codex_cli": {
             "command": "codex",
             "model": "",

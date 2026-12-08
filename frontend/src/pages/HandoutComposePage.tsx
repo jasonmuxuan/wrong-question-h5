@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
   BarChart3,
   BookOpen,
@@ -17,6 +18,7 @@ import {
   History,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Wand2,
@@ -34,6 +36,13 @@ export function HandoutComposePage() {
 
   const [cycleId, setCycleId] = useState<string>('');
   const [groupMode, setGroupMode] = useState<'by_knowledge' | 'by_student' | 'flat'>('by_knowledge');
+  const [selectedBookIds, setSelectedBookIds] = useState<number[]>([]);
+  const [matchStrategy, setMatchStrategy] = useState<'best' | 'priority' | 'balanced'>('best');
+  const [matchThreshold, setMatchThreshold] = useState<number>(0.3);
+  const [preserveManual, setPreserveManual] = useState<boolean>(true);
+  const [composing, setComposing] = useState(false);
+  const [rematching, setRematching] = useState(false);
+  const syncedCycleRef = useRef<number | null>(null);
   const [searchTargetItem, setSearchTargetItem] = useState<HandoutItem | null>(null);
   const [bookQuery, setBookQuery] = useState('');
   const [bookFilterId, setBookFilterId] = useState<string>('');
@@ -60,12 +69,62 @@ export function HandoutComposePage() {
     enabled: Boolean(activeId),
   });
 
+  const activeCycle = useMemo(() => {
+    const list = cyclesQ.data || [];
+    if (cycleId) return list.find((c) => c.id === Number(cycleId)) || list[0];
+    if (detailQ.data?.cycle_id) return list.find((c) => c.id === detailQ.data!.cycle_id) || list[0];
+    return list[0];
+  }, [cyclesQ.data, cycleId, detailQ.data]);
+
+  const books = booksQ.data || [];
+  const handout = detailQ.data;
+
+  // 当切换作业周期或教辅列表加载完成时，自动同步该作业对应的一对多教辅列表
+  useEffect(() => {
+    if (!activeCycle || books.length === 0) return;
+    if (syncedCycleRef.current === activeCycle.id) return;
+    syncedCycleRef.current = activeCycle.id;
+    const validSet = new Set(books.map((b) => b.id));
+    const saved = (activeCycle.book_ids || []).filter((bid) => validSet.has(bid));
+    if (saved.length > 0) {
+      setSelectedBookIds(saved);
+      return;
+    }
+    if (handout && handout.cycle_id === activeCycle.id && (handout.book_ids || []).length > 0) {
+      const fromHandout = (handout.book_ids || []).filter((bid) => validSet.has(bid));
+      if (fromHandout.length > 0) {
+        setSelectedBookIds(fromHandout);
+        return;
+      }
+    }
+    const sameSubject = books.filter((b) => b.subject === activeCycle.subject).map((b) => b.id);
+    setSelectedBookIds(sameSubject.length > 0 ? sameSubject : books.map((b) => b.id));
+  }, [activeCycle, books, handout]);
+
+  // 同步当前讲义的匹配策略与阈值到控制栏
+  useEffect(() => {
+    if (!handout) return;
+    if (handout.match_strategy) setMatchStrategy(handout.match_strategy);
+    if (handout.match_threshold !== undefined && handout.match_threshold !== null) {
+      setMatchThreshold(Number(handout.match_threshold));
+    }
+  }, [handout?.id]);
+
+  const boundSearchBookIds = useMemo(() => {
+    if (handout?.book_ids && handout.book_ids.length > 0) return handout.book_ids;
+    return selectedBookIds;
+  }, [handout?.book_ids, selectedBookIds]);
+
   const searchQ = useQuery<{ total: number; items: BookQuestion[] }>({
-    queryKey: ['compose-search', bookQuery, bookFilterId, qtypeFilter, searchLimit],
+    queryKey: ['compose-search', bookQuery, bookFilterId, boundSearchBookIds.join(','), qtypeFilter, searchLimit],
     queryFn: () => {
       const params = new URLSearchParams();
       if (bookQuery.trim()) params.set('q', bookQuery.trim());
-      if (bookFilterId) params.set('book_id', bookFilterId);
+      if (bookFilterId === 'bound' && boundSearchBookIds.length > 0) {
+        params.set('book_ids', boundSearchBookIds.join(','));
+      } else if (bookFilterId && bookFilterId !== 'bound') {
+        params.set('book_id', bookFilterId);
+      }
       if (qtypeFilter) params.set('qtype', qtypeFilter);
       params.set('limit', String(searchLimit));
       return apiGet(`/api/book-questions?${params.toString()}`);
@@ -103,20 +162,85 @@ export function HandoutComposePage() {
     return Array.from(new Set(raw.filter((x) => x.length >= 2))).slice(0, 7);
   }, [searchTargetItem]);
 
+  const updateCycleBookBinding = async (nextIds: number[]) => {
+    setSelectedBookIds(nextIds);
+    if (!activeCycle) return;
+    try {
+      await apiPatch(`/api/cycles/${activeCycle.id}`, { book_ids: nextIds });
+      qc.invalidateQueries({ queryKey: ['cycles'] });
+    } catch {
+      /* ignore silent save errors */
+    }
+  };
+
+  const toggleBookSelection = (bid: number) => {
+    const next = selectedBookIds.includes(bid)
+      ? selectedBookIds.filter((x) => x !== bid)
+      : [...selectedBookIds, bid];
+    updateCycleBookBinding(next);
+  };
+
+  const bumpBookPriority = (bid: number) => {
+    const idx = selectedBookIds.indexOf(bid);
+    if (idx <= 0) return;
+    const next = [...selectedBookIds];
+    [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+    updateCycleBookBinding(next);
+  };
+
   const handleCompose = async () => {
-    const cid = Number(cycleId || cyclesQ.data?.[0]?.id || 0);
+    const cid = activeCycle?.id || 0;
     if (!cid) {
       toast('请先选择收集周期', 'err');
       return;
     }
-    const h = await apiPost<Handout>('/api/handouts/compose', {
-      cycle_id: cid,
-      group_mode: groupMode,
-      book_ids: (booksQ.data || []).map((b) => b.id),
-    });
-    toast('已自动匹配教辅变式题并生成讲义');
-    qc.invalidateQueries({ queryKey: ['handouts'] });
-    navigate(`/handouts/${h.id}`);
+    setComposing(true);
+    try {
+      const h = await apiPost<Handout>('/api/handouts/compose', {
+        cycle_id: cid,
+        group_mode: groupMode,
+        book_ids: selectedBookIds,
+        match_strategy: matchStrategy,
+        match_threshold: matchThreshold,
+        save_cycle_books: true,
+      });
+      const matchedCount = (h.items || []).filter((x) => x.origin === 'book_match').length;
+      toast(
+        selectedBookIds.length === 0
+          ? '已生成原题重练讲义'
+          : `已按 ${selectedBookIds.length} 本教辅完成匹配（命中 ${matchedCount}/${h.items?.length || 0} 组）`,
+      );
+      qc.invalidateQueries({ queryKey: ['handouts'] });
+      qc.invalidateQueries({ queryKey: ['cycles'] });
+      navigate(`/handouts/${h.id}`);
+    } finally {
+      setComposing(false);
+    }
+  };
+
+  const handleRematch = async () => {
+    if (!handout) return;
+    setRematching(true);
+    try {
+      const h = await apiPost<Handout>(`/api/handouts/${handout.id}/rematch`, {
+        book_ids: selectedBookIds,
+        match_strategy: matchStrategy,
+        match_threshold: matchThreshold,
+        preserve_manual: preserveManual,
+        save_cycle_books: true,
+      });
+      const matchedCount = (h.items || []).filter((x) => x.origin === 'book_match').length;
+      toast(
+        selectedBookIds.length === 0
+          ? '已按无教辅模式重配为原题重练'
+          : `重新匹配完成（${selectedBookIds.length} 本教辅 · 命中 ${matchedCount}/${h.items?.length || 0} 组）`,
+      );
+      await qc.invalidateQueries({ queryKey: ['handout', activeId] });
+      qc.invalidateQueries({ queryKey: ['handouts'] });
+      qc.invalidateQueries({ queryKey: ['cycles'] });
+    } finally {
+      setRematching(false);
+    }
   };
 
   const patchItem = async (iid: number, body: Record<string, unknown>) => {
@@ -151,44 +275,203 @@ export function HandoutComposePage() {
     qc.invalidateQueries({ queryKey: ['handout', activeId] });
   };
 
-  const handout = detailQ.data;
+  const selectedQuestionTotal = books
+    .filter((b) => selectedBookIds.includes(b.id))
+    .reduce((sum, b) => sum + (b.question_count || 0), 0);
+
+  const strategyLabelMap: Record<string, string> = {
+    best: '综合最优',
+    priority: '按顺位优先',
+    balanced: '多本均衡',
+  };
 
   return (
     <div className="space-y-4">
-      <div className="card p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-amber-400 via-orange-500 to-pink-500 flex items-center justify-center shadow-[0_6px_16px_rgba(245,158,11,0.3)] shrink-0">
-            <FileSpreadsheet className="w-6 h-6 text-white" />
+      <div className="card p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-amber-400 via-orange-500 to-pink-500 flex items-center justify-center shadow-[0_6px_16px_rgba(245,158,11,0.3)] shrink-0">
+              <FileSpreadsheet className="w-6 h-6 text-white" />
+            </div>
+            <div>
+              <h1 className="text-lg font-extrabold flex items-center gap-2">
+                搜题组合与上课讲义排版
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800">
+                  一对多教辅匹配
+                </span>
+              </h1>
+              <p className="text-xs text-ink-muted mt-0.5">
+                为本次作业绑定 1~多本教辅并选择匹配机制 → 自动匹配同类变式题 → 导出 A4 讲义 HTML / .gddoc.md
+              </p>
+            </div>
           </div>
-          <div>
-            <h1 className="text-lg font-extrabold flex items-center gap-2">
-              搜题组合与上课讲义排版
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800">
-                双报告融合
-              </span>
-            </h1>
-            <p className="text-xs text-ink-muted mt-0.5">
-              按错因匹配教辅变式题 → 错题分析报告 &amp; 命题者说出卷报告 → 导出 A4 讲义 HTML / .gddoc.md
-            </p>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={activeCycle?.id || ''}
+              onChange={(e) => {
+                syncedCycleRef.current = null;
+                setCycleId(e.target.value);
+              }}
+              className="input w-auto text-xs"
+            >
+              {(cyclesQ.data || []).map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.class_name} · {c.title}
+                </option>
+              ))}
+            </select>
+            <select value={groupMode} onChange={(e) => setGroupMode(e.target.value as 'by_knowledge' | 'by_student' | 'flat')} className="input w-auto text-xs">
+              <option value="by_knowledge">按知识点分组</option>
+              <option value="by_student">按学生分组</option>
+              <option value="flat">顺序排练</option>
+            </select>
+            <button disabled={composing} onClick={handleCompose} className="btn btn-primary text-xs">
+              <Sparkles className={`w-3.5 h-3.5 ${composing ? 'animate-spin' : ''}`} />
+              {composing ? '匹配生成中…' : '按所选教辅生成新讲义'}
+            </button>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <select value={cycleId || cyclesQ.data?.[0]?.id || ''} onChange={(e) => setCycleId(e.target.value)} className="input w-auto text-xs">
-            {(cyclesQ.data || []).map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.class_name} · {c.title}
-              </option>
-            ))}
-          </select>
-          <select value={groupMode} onChange={(e) => setGroupMode(e.target.value as 'by_knowledge' | 'by_student' | 'flat')} className="input w-auto text-xs">
-            <option value="by_knowledge">按知识点分组</option>
-            <option value="by_student">按学生分组</option>
-            <option value="flat">顺序排练</option>
-          </select>
-          <button onClick={handleCompose} className="btn btn-primary text-xs">
-            <Sparkles className="w-3.5 h-3.5" /> 按错题匹配教辅生成讲义
-          </button>
+        {/* 作业 <-> 教辅 一对多对应与匹配机制设置 */}
+        <div className="rounded-2xl bg-subtle/80 border border-border-light p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-extrabold text-ink-primary flex items-center gap-1.5">
+                <SlidersHorizontal className="w-3.5 h-3.5 text-brand" />
+                作业对应教辅（支持 1 对多选）
+              </span>
+              <span className="px-2 py-0.5 rounded-full bg-blue-50 text-brand font-bold text-[11px]">
+                已对应 {selectedBookIds.length}/{books.length} 本 · 共 {selectedQuestionTotal} 道已拆题
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <button
+                onClick={() => updateCycleBookBinding(books.map((b) => b.id))}
+                className="px-2 py-0.5 rounded-lg bg-white border border-border-light hover:border-brand font-semibold"
+              >
+                全选教辅
+              </button>
+              {activeCycle?.subject && (
+                <button
+                  onClick={() =>
+                    updateCycleBookBinding(
+                      books.filter((b) => b.subject === activeCycle.subject).map((b) => b.id),
+                    )
+                  }
+                  className="px-2 py-0.5 rounded-lg bg-white border border-border-light hover:border-brand font-semibold"
+                >
+                  只选同科 ({activeCycle.subject})
+                </button>
+              )}
+              <button
+                onClick={() => updateCycleBookBinding([])}
+                className="px-2 py-0.5 rounded-lg bg-white border border-border-light hover:border-rose-300 text-ink-secondary font-semibold"
+              >
+                清空(仅原题)
+              </button>
+            </div>
+          </div>
+
+          {books.length === 0 ? (
+            <div className="text-xs text-ink-muted py-1">
+              当前暂无已上传教辅，请先去「教辅拆题」上传并拆解至少一本教辅 PDF。
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {books.map((b) => {
+                const orderIdx = selectedBookIds.indexOf(b.id);
+                const selected = orderIdx !== -1;
+                return (
+                  <div
+                    key={b.id}
+                    onClick={() => toggleBookSelection(b.id)}
+                    className={`px-2.5 py-1.5 rounded-xl border text-xs cursor-pointer transition flex items-center gap-1.5 select-none ${
+                      selected
+                        ? 'bg-white border-brand ring-1 ring-blue-200 text-ink-primary shadow-sm'
+                        : 'bg-white/60 border-border-light text-ink-muted hover:border-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`w-4 h-4 rounded flex items-center justify-center border text-[10px] font-bold shrink-0 ${
+                        selected ? 'bg-brand border-brand text-white' : 'bg-white border-slate-300'
+                      }`}
+                    >
+                      {selected ? (matchStrategy === 'priority' ? orderIdx + 1 : <Check className="w-3 h-3" />) : ''}
+                    </span>
+                    <span className="font-semibold">{b.title}</span>
+                    <span className="text-[11px] text-ink-muted">
+                      {b.subject} · {b.question_count}题
+                    </span>
+                    {b.question_count === 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 text-[10px] font-semibold">
+                        待拆题
+                      </span>
+                    )}
+                    {selected && matchStrategy === 'priority' && orderIdx > 0 && (
+                      <button
+                        type="button"
+                        title="提高该教辅匹配优先级"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          bumpBookPriority(b.id);
+                        }}
+                        className="ml-0.5 p-0.5 rounded hover:bg-blue-50 text-brand"
+                      >
+                        <ArrowLeft className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="pt-1 border-t border-border-light/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-ink-secondary">匹配机制：</span>
+              <select
+                value={matchStrategy}
+                onChange={(e) => setMatchStrategy(e.target.value as 'best' | 'priority' | 'balanced')}
+                className="input w-auto text-xs py-1"
+              >
+                <option value="best">综合最优匹配（多本选最高分）</option>
+                <option value="priority">按勾选顺位优先（先主书再辅书）</option>
+                <option value="balanced">多本均衡轮配（分散命中各书）</option>
+              </select>
+              <select
+                value={String(matchThreshold)}
+                onChange={(e) => setMatchThreshold(Number(e.target.value))}
+                className="input w-auto text-xs py-1"
+              >
+                <option value="0.15">宽松阈值 ≥15%（优先配出题）</option>
+                <option value="0.3">标准阈值 ≥30%（默认推荐）</option>
+                <option value="0.45">精准阈值 ≥45%（高相似才配）</option>
+              </select>
+            </div>
+
+            {handout && (
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1.5 text-[11px] text-ink-secondary cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={preserveManual}
+                    onChange={(e) => setPreserveManual(e.target.checked)}
+                    className="rounded border-slate-300 text-brand focus:ring-brand"
+                  />
+                  保留手动搜题/AI变式
+                </label>
+                <button
+                  disabled={rematching}
+                  onClick={handleRematch}
+                  className="btn btn-soft text-xs py-1 px-3"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${rematching ? 'animate-spin' : ''}`} />
+                  {rematching ? '重新匹配中…' : '按以上教辅与机制重配当前讲义'}
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -225,7 +508,18 @@ export function HandoutComposePage() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="space-y-1">
                 <div className="font-extrabold text-base">{handout.title}</div>
-                <div className="text-xs text-ink-muted">{handout.subtitle}</div>
+                <div className="text-xs text-ink-muted flex flex-wrap items-center gap-1.5">
+                  <span>{handout.subtitle}</span>
+                  {(handout.books || []).length > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-blue-50 text-brand font-semibold text-[11px]">
+                      对应教辅：{handout.books!.map((b) => b.title).join('、')}
+                    </span>
+                  )}
+                  <span className="px-2 py-0.5 rounded-full bg-slate-100 text-ink-secondary font-semibold text-[11px]">
+                    {strategyLabelMap[handout.match_strategy || 'best'] || '综合最优'}
+                    {handout.match_threshold != null ? ` · ≥${Math.round(handout.match_threshold * 100)}%` : ''}
+                  </span>
+                </div>
               </div>
               <div className="flex flex-wrap gap-2">
                 <a
@@ -445,19 +739,22 @@ export function HandoutComposePage() {
                   )}
 
                   <div className="flex flex-wrap gap-1.5 pt-1">
-                    {it.candidates.length > 1 && (
+                    {it.candidates.length > 0 && (
                       <button
                         onClick={() => patchItem(it.id, { action: 'swap' })}
                         className="btn btn-outline text-xs py-1 px-2.5"
                       >
-                        <RefreshCw className="w-3 h-3" /> 换一个候选 ({it.candidates.length})
+                        <RefreshCw className="w-3 h-3" />{' '}
+                        {it.origin === 'original_only'
+                          ? `选用候选 (${it.candidates.length})`
+                          : `换一个候选 (${it.candidates.length})`}
                       </button>
                     )}
                     <button
                       onClick={() => {
                         setSearchTargetItem(it);
                         setBookQuery(it.wrong_item?.knowledge_points?.[0] || '');
-                        setBookFilterId('');
+                        setBookFilterId(boundSearchBookIds.length > 0 ? 'bound' : '');
                         setQtypeFilter('');
                         setSearchLimit(30);
                         setExpandedAnswerIds({});
@@ -779,6 +1076,9 @@ export function HandoutComposePage() {
                 className="sm:col-span-3 input text-xs"
               >
                 <option value="">全部已拆教辅（{booksQ.data?.reduce((s, b) => s + (b.question_count || 0), 0) || 0}题）</option>
+                {boundSearchBookIds.length > 0 && (
+                  <option value="bound">当前作业对应教辅（{boundSearchBookIds.length}本）</option>
+                )}
                 {(booksQ.data || []).map((b) => (
                   <option key={b.id} value={String(b.id)}>
                     {b.title}（{b.question_count}题）

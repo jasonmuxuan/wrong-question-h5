@@ -77,3 +77,9 @@ uv run python -m app --lan   # 默认端口 8770
 cd frontend
 npm install && npm run dev   # http://localhost:5174（代理 /api -> 8770）
 ```
+
+### 本地题库 Agent（pi）
+
+在「引擎定时 → 本机算力自动读取与连接」中，可读取 `~/.tikuagent/agent` 的题库 Agent 模型与登录。选择支持图片的模型后点「设为默认算力」，同时用于切题、错题结构化和教辅拆题；「测试连通」会保存当前模型选择再执行真实请求。模型调用禁用工具、扩展、MCP 和技能，不复制 Key；失败会报错，不回退 Mock。默认命令为 `~/.local/bin/pi`，其他安装位置可调整 `data/settings.json` 的 `engines.tiku_agent.command`、`agent_dir`。
+
+本机验收（2026-12-06）：发现 27 个模型，`gpt-6.2-sol` 真实连通通过；合成图片上传 → 切题 → 选错 → 正确答案与错因分析，以及合成 PDF 教辅拆题均通过。16 项回归测试、前端构建和独立只读审校通过。尚未逐一实测全部模型或真实学生批次。

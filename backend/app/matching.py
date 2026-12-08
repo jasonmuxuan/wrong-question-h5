@@ -175,8 +175,13 @@ def rank_candidates(
     book_ids: list[int] | None = None,
     exclude: set[int] | None = None,
     top: int = 5,
+    strategy: str = "best",
+    threshold: float | None = None,
+    book_usage: dict[int, int] | None = None,
 ) -> list[dict]:
-    """根据知识点、错因关键词与题干相似度从教辅库打分匹配。"""
+    """根据知识点、错因关键词与题干相似度从教辅库打分匹配（支持一对多教辅与顺位/均衡策略）。"""
+    if book_ids is not None and len(book_ids) == 0:
+        return []
     exclude = exclude or set()
     kps = wrong_item.get("knowledge_points") or []
     tags = wrong_item.get("error_tags") or []
@@ -184,6 +189,7 @@ def rank_candidates(
     if book_ids:
         where = f" AND book_id IN ({','.join('?' * len(book_ids))})"
         args = list(book_ids)
+    book_order = {int(bid): idx for idx, bid in enumerate(book_ids or [])}
 
     cand: dict[int, dict] = {}
     for kp in kps:
@@ -218,7 +224,16 @@ def rank_candidates(
         # 若教辅解析或题干中呼应错因关键词（如 边界/有理化/符号/面积），给微弱加分
         analysis_blob = f"{r.get('stem_text') or ''} {r.get('analysis_text') or ''}"
         tag_bonus = 0.1 if any(t[:2] in analysis_blob for t in tags if len(t) >= 2) else 0.0
-        score = 0.55 * kp_s + 0.30 * fts_s + 0.10 * qtype_s + tag_bonus
-        scored.append({"id": cid, "score": round(min(1.0, score), 3)})
-    scored.sort(key=lambda x: -x["score"])
-    return scored[:top]
+        score = round(min(1.0, 0.55 * kp_s + 0.30 * fts_s + 0.10 * qtype_s + tag_bonus), 3)
+        bid = int(r["book_id"])
+        if strategy == "priority" and book_order:
+            meets = 1 if (threshold is not None and score >= threshold) else 0
+            sort_key = (-meets, book_order.get(bid, 9999), -score, cid)
+        elif strategy == "balanced" and book_usage is not None:
+            adj = score - 0.04 * book_usage.get(bid, 0)
+            sort_key = (-adj, -score, cid)
+        else:
+            sort_key = (-score, cid)
+        scored.append((sort_key, {"id": cid, "book_id": bid, "score": score}))
+    scored.sort(key=lambda x: x[0])
+    return [item for _, item in scored[:top]]

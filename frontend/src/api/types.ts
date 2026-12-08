@@ -39,6 +39,7 @@ export interface Cycle {
   end_date: string;
   trigger_at: string;
   auto_trigger: boolean;
+  book_ids?: number[];
   status: string;
   last_summarized_at?: string | null;
   counts: CycleCounts;
@@ -180,7 +181,7 @@ export interface HandoutItem {
   included: boolean;
   wrong_item: WrongItem | null;
   book_question: BookQuestion | null;
-  candidates: Array<{ id: number; label: string; pdf_page: number; book_title: string; stem_text: string; score: number }>;
+  candidates: Array<{ id: number; book_id?: number; label: string; pdf_page: number; book_title: string; stem_text: string; score: number }>;
   ai_variants?: AiVariantRecord[];
   generated_variant?: AiVariantRecord | null;
 }
@@ -198,6 +199,10 @@ export interface Handout {
   status: string;
   cycle_title?: string;
   class_name?: string;
+  book_ids?: number[];
+  books?: Array<{ id: number; title: string; subject: string }>;
+  match_strategy?: 'best' | 'priority' | 'balanced';
+  match_threshold?: number | null;
   item_count: number;
   items?: HandoutItem[];
 }
@@ -253,4 +258,33 @@ export interface TelemetrySummary {
     cut?: { engine: string; label: string; model: string };
     parse?: { engine: string; label: string; model: string };
   };
+}
+
+export interface BookParseBatch {
+  id: number;
+  pages_spec: string;
+  pages: number[];
+  page_count: number;
+  question_count: number;
+  engine: string;
+  model_name: string;
+  created_at: string;
+  synthetic?: boolean;
+}
+
+export interface BookParsedPageSummary {
+  pdf_page: number;
+  question_count: number;
+  updated_at: string;
+}
+
+export interface JobInfo {
+  id: number;
+  kind: string;
+  status: 'queued' | 'running' | 'done' | 'failed' | 'canceled';
+  progress: number;
+  total: number;
+  message: string;
+  error?: string | null;
+  result?: Record<string, unknown> | null;
 }

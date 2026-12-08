@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse
 
 from . import db, jobs, matching, pdfutil, telemetry
 from .config import DATA_DIR, FILES_DIR, LAN_ENABLED, PORT, VERSION, load_settings, public_settings, save_settings
-from .engines import ERROR_TAGS, QTYPES, ROLES, SUBJECTS, discover_local_cli_engines, get_engine, list_engines
+from .engines import EngineError, ERROR_TAGS, QTYPES, ROLES, SUBJECTS, discover_local_cli_engines, get_engine, list_engines
 
 router = APIRouter(prefix="/api")
 
@@ -109,13 +109,37 @@ def local_autoconnect(body: dict = Body(default={})):
             "effort": body.get("antigravity_effort") or cur_agy.get("effort") or "medium",
         }
 
+    t_info = info["tiku_agent"]
+    if t_info["installed"] and t_info["available_models"]:
+        current = (s.get("engines") or {}).get("tiku_agent") or {}
+        model = body.get("tiku_model") or current.get("model") or t_info["detected_model"]
+        if not any(m["id"] == model and m["images"] for m in t_info["available_models"]):
+            if body.get("set_default") == "tiku_agent" or body.get("tiku_model"):
+                raise HTTPException(400, "所选题库模型不可用或不支持图片，请刷新后重新选择")
+            t_info["note"] = "已保存的题库模型不可用，请重新选择；原配置已保留"
+        else:
+            effort = body.get("tiku_effort") or current.get("effort") or "medium"
+            if effort not in ("off", "minimal", "low", "medium", "high", "xhigh", "max"):
+                raise HTTPException(400, "无效的题库 Agent 思考档位")
+            patch["engines"]["tiku_agent"] = {"command": t_info["binary"], "model": model, "effort": effort}
+    elif body.get("set_default") == "tiku_agent":
+        raise HTTPException(400, t_info["note"] or "题库 Agent 没有可用的图片模型")
+
     set_default = body.get("set_default")
-    if set_default in ("codex_cli", "antigravity_cli"):
+    if set_default in ("codex_cli", "antigravity_cli", "tiku_agent"):
         patch["default_cut_engine"] = set_default
         patch["default_parse_engine"] = set_default
 
     saved = public_settings(save_settings(patch))
     return {"settings": saved, "discovery": info, "engines": list_engines()}
+
+
+@router.get("/engines/tiku_agent/models")
+def tiku_models():
+    try:
+        return get_engine("tiku_agent").models()
+    except EngineError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 @router.post("/engines/{name}/test")

@@ -12,8 +12,10 @@ from .remote import (
     MinerUCloudEngine,
     MinerULocalEngine,
     OpenAICompatEngine,
-    discover_local_cli_engines,
+    discover_local_cli_engines as _discover_local_cli_engines,
 )
+
+from .tiku import TikuAgentEngine
 
 __all__ = [
     "ERROR_TAGS",
@@ -38,6 +40,8 @@ def get_engine(name: str | None = None, purpose: str = "cut") -> QuestionPipelin
         return MockEngine()
     if name == "docling":
         return DoclingEngine(econf.get("docling") or {})
+    if name == "tiku_agent":
+        return TikuAgentEngine(econf.get("tiku_agent") or {})
     if name == "codex_cli":
         return CodexCLIEngine(econf.get("codex_cli") or {})
     if name == "antigravity_cli":
@@ -56,6 +60,12 @@ def get_engine(name: str | None = None, purpose: str = "cut") -> QuestionPipelin
 def get_configured_vlm() -> VLMBaseEngine | None:
     s = load_settings()
     econf = s.get("engines") or {}
+    if s.get("default_parse_engine") == "tiku_agent":
+        eng = TikuAgentEngine(econf.get("tiku_agent") or {})
+        ok, note = eng.configured()
+        if not ok:
+            raise EngineError(note)
+        return eng
     for cls, key in (
         (GeminiAPIEngine, "gemini_api"),
         (OpenAICompatEngine, "openai_compat"),
@@ -75,6 +85,7 @@ def list_engines() -> list[dict]:
     specs = [
         ("mock", MockEngine()),
         ("docling", DoclingEngine(econf.get("docling") or {})),
+        ("tiku_agent", TikuAgentEngine(econf.get("tiku_agent") or {})),
         ("codex_cli", CodexCLIEngine(econf.get("codex_cli") or {})),
         ("antigravity_cli", AntigravityCLIEngine(econf.get("antigravity_cli") or {})),
         ("mineru_cloud", MinerUCloudEngine(econf.get("mineru_cloud") or {})),
@@ -94,3 +105,9 @@ def list_engines() -> list[dict]:
             "note": note,
         })
     return out
+
+
+def discover_local_cli_engines(refresh: bool = False, conf: dict | None = None) -> dict:
+    info = _discover_local_cli_engines(refresh=refresh, conf=conf)
+    info["tiku_agent"] = TikuAgentEngine((conf or {}).get("tiku_agent") or {}).discovery()
+    return info

@@ -739,8 +739,13 @@ export function CycleWorkspacePage() {
           {tab === 'wrong' && (
             <div className="space-y-3">
               <div className="card p-3.5 flex flex-wrap items-center justify-between gap-2">
-                <div className="text-sm font-bold">
-                  已结构化错题与错因诊断（{wrongQ.data?.length || 0} 题）
+                <div className="text-sm font-bold flex items-center gap-2">
+                  <span>已结构化错题与错因诊断（{wrongQ.data?.length || 0} 题）</span>
+                  {(activeCycle.book_ids?.length || 0) > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-blue-50 text-brand text-[11px] font-semibold">
+                      已对应 {activeCycle.book_ids!.length} 本教辅
+                    </span>
+                  )}
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <button
