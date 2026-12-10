@@ -427,3 +427,58 @@ def test_book_parse_batches_page_filter_and_qcards_range(tmp_path: Path):
     j1 = qc_1.json()
     assert j1["source_key"] == f"book_questions:book:{bk['id']}:pages:1"
     assert j1["latest"]["count"] == q_p1["total"]
+
+
+def test_presets_share_token_local_ollama_and_env_defaults(monkeypatch):
+    from app.config import load_settings
+
+    # 1. 国内平台预设列表
+    pr = client.get("/api/engines/presets")
+    assert pr.status_code == 200
+    preset_ids = {p["id"] for p in pr.json()["presets"]}
+    assert {"zhipu", "siliconflow", "aliyun", "ollama", "mineru_cloud"}.issubset(preset_ids)
+
+    # 2. 本地 Ollama 免 Key 地址校验通过
+    qp_local = client.post(
+        "/api/engines/quick-parse",
+        json={"raw_text": "", "preset": "ollama", "save": True, "test": False, "set_default": False},
+    )
+    assert qp_local.status_code == 200
+    det_local = qp_local.json()["detected"]
+    assert det_local["base_url"] == "http://127.0.0.1:11434/v1"
+    oa_eng = next(e for e in qp_local.json()["engines"] if e["name"] == "openai_compat")
+    assert oa_eng["configured"] is True
+
+    # 3. 预设 + 纯 Key 识别 & 分享口令导出/导入闭环
+    qp_zhipu = client.post(
+        "/api/engines/quick-parse",
+        json={"raw_text": "1234567890abcdef1234567890abcdef.testsecret99", "preset": "zhipu", "save": True, "test": False},
+    )
+    assert qp_zhipu.status_code == 200
+    assert qp_zhipu.json()["detected"]["base_url"] == "https://open.bigmodel.cn/api/paas/v4"
+    assert qp_zhipu.json()["detected"]["model"] == "glm-4v-flash"
+
+    st_res = client.post("/api/engines/share-token", json={"engine": "openai_compat"})
+    assert st_res.status_code == 200
+    token_str = st_res.json()["token"]
+    assert token_str.startswith("WQHCFG:")
+
+    # 换回别的值再通过分享口令还原
+    client.put("/api/settings", json={"engines": {"openai_compat": {"base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini", "api_key": None}}})
+    imp = client.post(
+        "/api/engines/quick-parse",
+        json={"raw_text": token_str, "save": True, "test": False, "set_default": True},
+    )
+    assert imp.status_code == 200
+    assert imp.json()["detected"]["base_url"] == "https://open.bigmodel.cn/api/paas/v4"
+    assert imp.json()["settings"]["default_parse_engine"] == "openai_compat"
+
+    # 4. 环境变量兜底（当 settings.json 未填 api_key 时自动生效）
+    monkeypatch.setenv("WQH_OPENAI_API_KEY", "sk-env-demo-1234567890")
+    monkeypatch.setenv("WQH_OPENAI_BASE_URL", "https://api.siliconflow.cn/v1")
+    monkeypatch.setenv("WQH_OPENAI_MODEL", "Qwen/Qwen2.5-VL-72B-Instruct")
+    client.put("/api/settings", json={"engines": {"openai_compat": {"base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini", "api_key": None}}})
+    loaded = load_settings()
+    assert loaded["engines"]["openai_compat"]["api_key"] == "sk-env-demo-1234567890"
+    assert loaded["engines"]["openai_compat"]["base_url"] == "https://api.siliconflow.cn/v1"
+    assert loaded["engines"]["openai_compat"]["model"] == "Qwen/Qwen2.5-VL-72B-Instruct"

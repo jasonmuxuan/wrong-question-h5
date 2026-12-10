@@ -4,6 +4,7 @@ import { Check, CheckCircle2, Clock, Copy, Cpu, Link2, Plug, RefreshCw, Save, Sp
 import { apiGet, apiPost, apiPut, toast } from '../api/client';
 import { AutoTextarea } from '../components/AutoTextarea';
 import type { EngineInfo } from '../api/types';
+import type { EnginePreset } from '../components/EngineQuickSetupModal';
 
 interface LocalDiscovery {
   tiku_agent: {
@@ -28,6 +29,13 @@ interface LocalDiscovery {
     logged_in: boolean;
     detected_model: string;
     available_models: Array<{ id: string; label: string }>;
+  };
+  ollama?: {
+    installed: boolean;
+    base_url: string;
+    models: string[];
+    vision_models: string[];
+    recommended?: string;
   };
 }
 
@@ -83,6 +91,10 @@ export function SettingsPage() {
     queryKey: ['mcp-info'],
     queryFn: () => apiGet('/api/mcp/info'),
   });
+  const presetsQ = useQuery<{ presets: EnginePreset[] }>({
+    queryKey: ['engine-presets'],
+    queryFn: () => apiGet('/api/engines/presets'),
+  });
 
   const [mcpTab, setMcpTab] = useState<'streamableHttp' | 'stdio'>('streamableHttp');
   const [mcpCopied, setMcpCopied] = useState<string>('');
@@ -95,8 +107,10 @@ export function SettingsPage() {
   const [testingName, setTestingName] = useState<string>('');
   const [discovering, setDiscovering] = useState(false);
   const [rawSnippet, setRawSnippet] = useState('');
+  const [selectedPreset, setSelectedPreset] = useState('');
   const [setDefaultOnQuick, setSetDefaultOnQuick] = useState(true);
   const [quickBusy, setQuickBusy] = useState(false);
+  const [shareToken, setShareToken] = useState('');
   const [quickResult, setQuickResult] = useState<{
     detected: { engine: string; base_url: string; model: string; key_masked: string };
     models: string[];
@@ -147,7 +161,7 @@ export function SettingsPage() {
     qc.invalidateQueries({ queryKey: ['engines'] });
   };
 
-  const handleAutoConnectLocal = async (setDefault?: 'codex_cli' | 'antigravity_cli' | 'tiku_agent') => {
+  const handleAutoConnectLocal = async (setDefault?: 'codex_cli' | 'antigravity_cli' | 'tiku_agent' | 'ollama') => {
     setDiscovering(true);
     try {
       const res = await apiPost<{ settings: SettingsData; discovery: LocalDiscovery }>(
@@ -170,10 +184,16 @@ export function SettingsPage() {
       qc.setQueryData(['settings'], res.settings);
       qc.invalidateQueries({ queryKey: ['settings'] });
       qc.invalidateQueries({ queryKey: ['engines'] });
+      const labelMap: Record<string, string> = {
+        tiku_agent: '本地题库 Agent',
+        codex_cli: '本地 Codex',
+        antigravity_cli: '本地 Antigravity',
+        ollama: '本地 Ollama',
+      };
       toast(
         setDefault
-          ? `已读取本机算力并设为默认（${setDefault === 'tiku_agent' ? '本地题库 Agent' : setDefault === 'codex_cli' ? '本地 Codex' : '本地 Antigravity'}）`
-          : '已读取题库 Agent、Codex 与 Antigravity 的本机模型配置',
+          ? `已读取本机算力并设为默认（${labelMap[setDefault] || setDefault}）`
+          : '已读取本机题库 Agent、Codex、Antigravity 与 Ollama 配置',
       );
     } finally {
       setDiscovering(false);
@@ -196,15 +216,21 @@ export function SettingsPage() {
   };
 
   const handleSetCutEngine = async (engineName: string, label: string) => {
-    await apiPut('/api/settings', { default_cut_engine: engineName });
-    setForm((prev) => (prev ? { ...prev, default_cut_engine: engineName } : prev));
+    await apiPut('/api/settings', {
+      default_cut_engine: engineName,
+      default_parse_engine: engineName,
+    });
+    setForm((prev) =>
+      prev ? { ...prev, default_cut_engine: engineName, default_parse_engine: engineName } : prev,
+    );
     qc.invalidateQueries({ queryKey: ['settings'] });
     qc.invalidateQueries({ queryKey: ['engines'] });
-    toast(`已将 ${label} 设为默认切题/拆教辅引擎（0 Token）`);
+    qc.invalidateQueries({ queryKey: ['telemetry-summary'] });
+    toast(`已将 ${label} 设为默认切题与拆教辅引擎（0 Token）`);
   };
 
   const handleQuickParse = async () => {
-    if (!rawSnippet.trim()) return;
+    if (!rawSnippet.trim() && !selectedPreset) return;
     setQuickBusy(true);
     try {
       const res = await apiPost<{
@@ -214,6 +240,7 @@ export function SettingsPage() {
         settings: SettingsData;
       }>('/api/engines/quick-parse', {
         raw_text: rawSnippet,
+        preset: selectedPreset || undefined,
         save: true,
         test: true,
         set_default: setDefaultOnQuick,
@@ -229,6 +256,17 @@ export function SettingsPage() {
       toast(`已识别 ${res.detected.engine} 并接入（模型：${res.detected.model || '默认'}）`);
     } finally {
       setQuickBusy(false);
+    }
+  };
+
+  const handleExportShareToken = async () => {
+    const res = await apiPost<{ token: string; engine: string; model: string }>('/api/engines/share-token', {});
+    setShareToken(res.token);
+    try {
+      await navigator.clipboard.writeText(res.token);
+      toast('已生成并复制配置口令（WQHCFG:...），对方粘贴即可一键启用');
+    } catch {
+      toast('已生成配置口令，请手动复制下方口令');
     }
   };
 
@@ -340,11 +378,45 @@ export function SettingsPage() {
           </label>
         </div>
 
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-semibold text-cyan-200">常用预设（选平台后只需粘 Key）：</span>
+          {(presetsQ.data?.presets || []).map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => {
+                setSelectedPreset((cur) => (cur === p.id ? '' : p.id));
+                if (p.engine === 'openai_compat' && form) {
+                  setForm({
+                    ...form,
+                    engines: {
+                      ...form.engines,
+                      openai_compat: { ...form.engines.openai_compat, base_url: p.base_url, model: p.model },
+                    },
+                  });
+                }
+              }}
+              className={`px-2 py-0.5 rounded-full text-[11px] font-bold border transition ${
+                selectedPreset === p.id
+                  ? 'bg-cyan-400 text-slate-900 border-cyan-300'
+                  : 'bg-white/10 text-cyan-100 border-cyan-400/30 hover:bg-white/20'
+              }`}
+              title={p.note}
+            >
+              {p.name}（{p.tag}）
+            </button>
+          ))}
+        </div>
+
         <AutoTextarea
           value={rawSnippet}
           onChange={(e) => setRawSnippet(e.target.value)}
           minRows={2}
-          placeholder={`直接粘贴整段内容，例如：\nsk-xxxxxx   https://api.hao.ai/v1   gpt-6.1-sol`}
+          placeholder={
+            selectedPreset
+              ? `已选预设，只需粘贴 API Key（或 WQHCFG:... 分享口令）即可`
+              : `直接粘贴整段内容 / 分享口令（WQHCFG:...），例如：\nsk-xxxxxx   https://api.siliconflow.cn/v1   Qwen/Qwen2.5-VL-72B-Instruct`
+          }
           className="w-full rounded-2xl bg-white/10 border-2 border-cyan-400/35 text-white placeholder:text-slate-300/70 px-3.5 py-2.5 text-xs outline-none focus:border-cyan-300"
         />
 
@@ -354,16 +426,32 @@ export function SettingsPage() {
               ? `已识别：${quickResult.detected.engine} ｜ ${quickResult.detected.base_url} ｜ Key: ${quickResult.detected.key_masked}${
                   quickResult.models.length ? ` ｜ 拉取到 ${quickResult.models.length} 个模型` : ''
                 }`
-              : '支持 OpenAI/GPT 中转（如 HaoAI）、Gemini、MinerU 自动分流'}
+              : '支持智谱(免费)/硅基流动/阿里云/OpenAI/Gemini/Ollama/MinerU/分享口令(WQHCFG:...)'}
           </div>
-          <button
-            onClick={handleQuickParse}
-            disabled={quickBusy || !rawSnippet.trim()}
-            className="btn bg-gradient-to-r from-cyan-500 to-blue-500 text-white text-xs py-2 px-4 shadow-neon-blue"
-          >
-            <Sparkles className="w-3.5 h-3.5" /> {quickBusy ? '正在解析并测试…' : '一键识别并接入'}
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={handleExportShareToken}
+              className="btn bg-white/10 hover:bg-white/20 border border-cyan-300/40 text-cyan-100 text-xs py-2 px-3"
+              title="把当前已配好的云端 Key 生成一行口令发给 Windows/Mac 同事"
+            >
+              生成配置分享口令
+            </button>
+            <button
+              onClick={handleQuickParse}
+              disabled={quickBusy || (!rawSnippet.trim() && !selectedPreset)}
+              className="btn bg-gradient-to-r from-cyan-500 to-blue-500 text-white text-xs py-2 px-4 shadow-neon-blue"
+            >
+              <Sparkles className="w-3.5 h-3.5" /> {quickBusy ? '正在解析并测试…' : '一键识别并接入'}
+            </button>
+          </div>
         </div>
+        {shareToken && (
+          <div className="rounded-xl bg-slate-950/60 border border-cyan-400/30 p-2.5 text-[11px] text-cyan-200 space-y-1">
+            <div className="font-bold">分享口令（仅限发给信任的同事/本校老师，对方粘贴到上方框点接入即可）：</div>
+            <div className="font-mono break-all select-all text-white">{shareToken}</div>
+          </div>
+        )}
         {quickResult?.test && <TestBadge res={quickResult.test} />}
       </div>
 
@@ -691,6 +779,40 @@ export function SettingsPage() {
               </button>
             </div>
             {testResult.antigravity_cli && <TestBadge res={testResult.antigravity_cli} />}
+          </div>
+
+          {/* 本地 Ollama（Windows / Mac 通用免 Key） */}
+          <div className="rounded-xl border border-border-light bg-white p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-bold text-xs text-ink-primary">本地 Ollama（Windows / Mac 免 Key）</div>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                  discoveryQ.data?.ollama?.installed
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {discoveryQ.isLoading
+                  ? '正在检测…'
+                  : discoveryQ.data?.ollama?.installed
+                  ? `已运行 · ${discoveryQ.data.ollama.models.length} 个模型`
+                  : '未检测到 11434 端口'}
+              </span>
+            </div>
+            <div className="text-[11px] text-ink-muted">
+              {discoveryQ.data?.ollama?.installed
+                ? `推荐视觉模型：${discoveryQ.data.ollama.recommended || '请先 ollama pull qwen2.5vl:7b'}`
+                : 'Windows 用户安装 Ollama 并执行 ollama pull qwen2.5vl:7b 后即可离线免 Key 使用'}
+            </div>
+            <div className="flex gap-2">
+              <button
+                onClick={() => handleAutoConnectLocal('ollama')}
+                disabled={discovering || !discoveryQ.data?.ollama?.installed}
+                className="btn btn-soft text-xs py-1 px-2.5 flex-1"
+              >
+                一键接入 Ollama 为默认算力
+              </button>
+            </div>
           </div>
         </div>
       </div>

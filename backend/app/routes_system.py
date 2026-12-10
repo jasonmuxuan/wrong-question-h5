@@ -1,6 +1,8 @@
 """系统状态、设置、引擎测试、任务查询、静态文件与一键演示数据。"""
 from __future__ import annotations
 
+import base64
+import json
 import re
 import socket
 import time
@@ -15,6 +17,7 @@ from fastapi.responses import FileResponse
 from . import db, jobs, matching, pdfutil, telemetry
 from .config import DATA_DIR, FILES_DIR, LAN_ENABLED, PORT, VERSION, load_settings, public_settings, save_settings
 from .engines import EngineError, ERROR_TAGS, QTYPES, ROLES, SUBJECTS, discover_local_cli_engines, get_engine, list_engines
+from .engines.remote import _is_local_url
 
 router = APIRouter(prefix="/api")
 
@@ -125,6 +128,21 @@ def local_autoconnect(body: dict = Body(default={})):
     elif body.get("set_default") == "tiku_agent":
         raise HTTPException(400, t_info["note"] or "题库 Agent 没有可用的图片模型")
 
+    o_info = info.get("ollama") or {}
+    if body.get("set_default") == "ollama":
+        if not o_info.get("installed"):
+            raise HTTPException(400, "未检测到本机 Ollama（11434 端口），请先启动 Ollama")
+        picked_ollama = body.get("ollama_model") or o_info.get("recommended") or (o_info.get("models") or [""])[0]
+        if not picked_ollama:
+            raise HTTPException(400, "本机 Ollama 尚未拉取模型，请先运行如：ollama pull qwen2.5vl:7b")
+        patch["engines"]["openai_compat"] = {
+            "base_url": o_info["base_url"],
+            "model": picked_ollama,
+            "api_key": None,
+        }
+        patch["default_cut_engine"] = "openai_compat"
+        patch["default_parse_engine"] = "openai_compat"
+
     set_default = body.get("set_default")
     if set_default in ("codex_cli", "antigravity_cli", "tiku_agent"):
         patch["default_cut_engine"] = set_default
@@ -132,6 +150,81 @@ def local_autoconnect(body: dict = Body(default={})):
 
     saved = public_settings(save_settings(patch))
     return {"settings": saved, "discovery": info, "engines": list_engines()}
+
+
+ENGINE_PRESETS = [
+    {
+        "id": "zhipu",
+        "name": "智谱清言开放平台",
+        "tag": "免费推荐",
+        "engine": "openai_compat",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "model": "glm-4v-flash",
+        "no_key": False,
+        "apply_url": "https://bigmodel.cn/usercenter/proj-mgmt/apikeys",
+        "note": "glm-4v-flash 免费且不限 Windows/Mac，国内直连注册即可领 Key",
+    },
+    {
+        "id": "siliconflow",
+        "name": "硅基流动 SiliconFlow",
+        "tag": "送免费额度",
+        "engine": "openai_compat",
+        "base_url": "https://api.siliconflow.cn/v1",
+        "model": "Qwen/Qwen2.5-VL-72B-Instruct",
+        "no_key": False,
+        "apply_url": "https://cloud.siliconflow.cn/account/ak",
+        "note": "国内直连极快，Qwen2.5-VL 对理科公式与教辅扫描件准确率高",
+    },
+    {
+        "id": "aliyun",
+        "name": "阿里云百炼（通义千问 VL）",
+        "tag": "高精度",
+        "engine": "openai_compat",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "model": "qwen-vl-max",
+        "no_key": False,
+        "apply_url": "https://bailian.console.aliyun.com/",
+        "note": "印刷与学生手写混排识别强，新账号通常带体验额度",
+    },
+    {
+        "id": "volcengine",
+        "name": "火山方舟（豆包视觉）",
+        "tag": "国内直连",
+        "engine": "openai_compat",
+        "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "model": "doubao-1.5-vision-pro-32k",
+        "no_key": False,
+        "apply_url": "https://console.volcengine.com/ark",
+        "note": "适合中文教辅版面解析，需填控制台接入点/模型名",
+    },
+    {
+        "id": "ollama",
+        "name": "Ollama 本机模型（免 Key）",
+        "tag": "纯离线免费",
+        "engine": "openai_compat",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "qwen2.5vl:7b",
+        "no_key": True,
+        "apply_url": "https://ollama.com/download",
+        "note": "Windows/Mac 装好 Ollama 并拉取视觉模型后零费用离线运行",
+    },
+    {
+        "id": "mineru_cloud",
+        "name": "MinerU 云端官方 API",
+        "tag": "专业拆卷",
+        "engine": "mineru_cloud",
+        "base_url": "https://mineru.net",
+        "model": "vlm",
+        "no_key": False,
+        "apply_url": "https://mineru.net/apiManage/token",
+        "note": "专注 PDF/教辅切题与公式转 LaTeX，每天带免费额度",
+    },
+]
+
+
+@router.get("/engines/presets")
+def engine_presets():
+    return {"presets": ENGINE_PRESETS}
 
 
 @router.get("/engines/tiku_agent/models")
@@ -157,11 +250,11 @@ def test_engine(name: str):
 
 
 def _fetch_openai_models(base_url: str, api_key: str) -> list[str]:
-    if not base_url or not api_key:
+    if not base_url or (not api_key and not _is_local_url(base_url)):
         return []
     url = f"{base_url.rstrip('/')}/models"
     try:
-        r = httpx.get(url, headers={"Authorization": f"Bearer {api_key}"}, timeout=12)
+        r = httpx.get(url, headers={"Authorization": f"Bearer {api_key or 'ollama'}"}, timeout=12)
         if r.status_code != 200:
             return []
         data = r.json().get("data") or []
@@ -192,60 +285,99 @@ def _pick_best_model(models: list[str], current: str = "") -> str:
     return models[0] if models else (current or "gpt-4o-mini")
 
 
-def _parse_api_snippet(raw_text: str) -> dict:
+def _decode_share_token(text: str) -> dict | None:
+    m = re.search(r"WQHCFG:([A-Za-z0-9_-]+)", text or "")
+    if not m:
+        return None
+    token = m.group(1)
+    pad = "=" * (-len(token) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(token + pad).decode("utf-8")
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and obj.get("engine"):
+            return {
+                "engine": str(obj.get("engine") or "openai_compat"),
+                "base_url": str(obj.get("base_url") or ""),
+                "key": str(obj.get("api_key") or obj.get("api_token") or ""),
+                "model": str(obj.get("model") or ""),
+            }
+    except Exception:
+        return None
+    return None
+
+
+def _parse_api_snippet(raw_text: str, preset_id: str = "") -> dict:
     text = (raw_text or "").strip()
+    shared = _decode_share_token(text)
+    if shared:
+        return shared
+
+    preset = next((p for p in ENGINE_PRESETS if p["id"] == preset_id), None)
     urls = [u.rstrip(".,;\"'`)]}>") for u in re.findall(r"https?://[^\s\"'`<>]+", text)]
     api_urls = [u for u in urls if not re.search(r"(\.sh|\.ps1|\.py|/install/)", u, re.I)]
     picked_url = ""
     for u in api_urls:
-        if "/v1" in u or "api." in u or "generativelanguage" in u or "mineru" in u:
+        if "/v1" in u or "/v4" in u or "/v3" in u or "api." in u or "generativelanguage" in u or "mineru" in u or _is_local_url(u):
             picked_url = u
             break
     if not picked_url and api_urls:
         picked_url = api_urls[0]
 
-    # Key 识别
+    # Key 识别（支持 Gemini、OpenAI/中转 sk-、智谱 id.secret、MinerU JWT）
     gemini_m = re.search(r"\b(AIza[0-9A-Za-z_-]{20,})\b", text)
     sk_m = re.search(r"\b(sk-[0-9A-Za-z._-]{16,})\b", text)
+    zhipu_m = re.search(r"\b([0-9a-f]{24,}\.[0-9A-Za-z_-]{10,})\b", text)
     jwt_m = re.search(r"\b(eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,})\b", text)
     kv_m = re.search(r"(?:API_KEY|TOKEN|Bearer)\s*[:=\s]+\s*[\"']?([A-Za-z0-9._-]{16,})[\"']?", text, re.I)
 
     key = ""
-    engine = "openai_compat"
+    engine = preset["engine"] if preset else "openai_compat"
     if gemini_m:
         engine = "gemini_api"
         key = gemini_m.group(1)
-    elif jwt_m and ("mineru" in text.lower() or "mineru.net" in picked_url.lower()):
+    elif jwt_m and ("mineru" in text.lower() or "mineru.net" in picked_url.lower() or (preset and preset["engine"] == "mineru_cloud")):
         engine = "mineru_cloud"
         key = jwt_m.group(1)
     elif sk_m:
         engine = "openai_compat"
         key = sk_m.group(1)
+    elif zhipu_m:
+        engine = "openai_compat"
+        key = zhipu_m.group(1)
+        if not picked_url:
+            picked_url = "https://open.bigmodel.cn/api/paas/v4"
     elif kv_m:
         key = kv_m.group(1)
         if "mineru" in text.lower() or "mineru.net" in picked_url.lower():
             engine = "mineru_cloud"
         elif "gemini" in text.lower() or "generativelanguage" in picked_url.lower():
             engine = "gemini_api"
+    elif preset and not urls and " " not in text and len(text) >= 16:
+        # 选定了预设平台后，用户只粘入纯 Key 字符串
+        key = text
 
     if not picked_url:
-        if engine == "gemini_api":
+        if preset:
+            picked_url = preset["base_url"]
+        elif engine == "gemini_api":
             picked_url = "https://generativelanguage.googleapis.com"
         elif engine == "mineru_cloud":
             picked_url = "https://mineru.net"
+        elif "ollama" in text.lower():
+            picked_url = "http://127.0.0.1:11434/v1"
         else:
             picked_url = "https://api.openai.com/v1"
     elif engine == "openai_compat":
-        # 若粘贴了域名根路径如 https://api.hao.ai 且无 /v1，自动补全 /v1
+        # 若粘贴了域名根路径如 https://api.hao.ai 且无 /v1 或 /v4，自动补全 /v1
         if re.match(r"^https?://[^/]+/?$", picked_url):
             picked_url = picked_url.rstrip("/") + "/v1"
 
     model_m = re.search(
-        r"(?:model\s*[:=]\s*[\"']?([A-Za-z0-9._-]+)|\b(gpt-[0-9A-Za-z._-]+|gemini-[0-9A-Za-z._-]+|claude-[0-9A-Za-z._-]+|qwen[0-9A-Za-z._-]*|deepseek-[0-9A-Za-z._-]+)\b)",
+        r"(?:model\s*[:=]\s*[\"']?([A-Za-z0-9._:/-]+)|\b(gpt-[0-9A-Za-z._-]+|gemini-[0-9A-Za-z._-]+|claude-[0-9A-Za-z._-]+|glm-[0-9A-Za-z._-]+|qwen[0-9A-Za-z._/-]*|doubao-[0-9A-Za-z._-]+|deepseek-[0-9A-Za-z._-]+)\b)",
         text,
         re.I,
     )
-    model = (model_m.group(1) or model_m.group(2)) if model_m else ""
+    model = (model_m.group(1) or model_m.group(2)) if model_m else (preset["model"] if preset else "")
     return {"engine": engine, "base_url": picked_url, "key": key, "model": model}
 
 
@@ -255,7 +387,7 @@ def fetch_openai_models(body: dict = Body(default={})):
     conf = (s.get("engines") or {}).get("openai_compat") or {}
     base_url = str(body.get("base_url") or conf.get("base_url") or "").strip()
     api_key = str(body.get("api_key") or conf.get("api_key") or "").strip()
-    if not base_url or not api_key:
+    if not base_url or (not api_key and not _is_local_url(base_url)):
         raise HTTPException(400, "请先填写 Base URL 与 API Key")
     models = _fetch_openai_models(base_url, api_key)
     if not models:
@@ -263,15 +395,42 @@ def fetch_openai_models(body: dict = Body(default={})):
     return {"models": models, "recommended": _pick_best_model(models, str(conf.get("model") or ""))}
 
 
+@router.post("/engines/share-token")
+def export_share_token(body: dict = Body(default={})):
+    """生成一段可发给同事/Windows 端用户的快速配置口令（WQHCFG:...）。"""
+    s = load_settings()
+    eng = str(body.get("engine") or s.get("default_parse_engine") or "openai_compat")
+    econf = s.get("engines") or {}
+    if eng not in ("openai_compat", "gemini_api", "mineru_cloud"):
+        eng = "openai_compat" if (econf.get("openai_compat") or {}).get("api_key") else (
+            "gemini_api" if (econf.get("gemini_api") or {}).get("api_key") else "mineru_cloud"
+        )
+    conf = econf.get(eng) or {}
+    key = str(conf.get("api_key") or conf.get("api_token") or "").strip()
+    if not key and not (eng == "openai_compat" and _is_local_url(str(conf.get("base_url") or ""))):
+        raise HTTPException(400, "当前尚未配置可导出的云端 API Key / Token")
+    payload = {
+        "v": 1,
+        "engine": eng,
+        "base_url": str(conf.get("base_url") or ""),
+        "model": str(conf.get("model") or conf.get("model_version") or ""),
+        "api_key": key,
+    }
+    encoded = base64.urlsafe_b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii").rstrip("=")
+    return {"token": f"WQHCFG:{encoded}", "engine": eng, "model": payload["model"]}
+
+
 @router.post("/engines/quick-parse")
 def quick_parse_and_connect(body: dict = Body(...)):
     raw_text = str(body.get("raw_text") or "").strip()
-    if not raw_text:
-        raise HTTPException(400, "请先粘贴包含 API Key 或 Base URL 的内容")
+    preset_id = str(body.get("preset") or "").strip()
+    if not raw_text and not preset_id:
+        raise HTTPException(400, "请先粘贴包含 API Key、分享口令或 Base URL 的内容")
 
-    parsed = _parse_api_snippet(raw_text)
+    parsed = _parse_api_snippet(raw_text, preset_id=preset_id)
     eng_name = parsed["engine"]
-    if not parsed["key"]:
+    is_local_oa = eng_name == "openai_compat" and _is_local_url(parsed["base_url"])
+    if not parsed["key"] and not is_local_oa:
         raise HTTPException(400, "未能从粘贴内容中识别出 API Key / Token，请检查是否包含完整密钥")
 
     fetched_models: list[str] = []
@@ -302,7 +461,7 @@ def quick_parse_and_connect(body: dict = Body(...)):
         patch["engines"]["openai_compat"] = {
             "base_url": parsed["base_url"],
             "model": parsed["model"],
-            "api_key": parsed["key"],
+            "api_key": parsed["key"] if parsed["key"] else None,
         }
 
     if set_default:
@@ -317,7 +476,9 @@ def quick_parse_and_connect(body: dict = Body(...)):
             "engine": eng_name,
             "base_url": parsed["base_url"],
             "model": parsed["model"],
-            "key_masked": f"{parsed['key'][:6]}…{parsed['key'][-4:]}" if len(parsed["key"]) > 10 else "••••",
+            "key_masked": "本地免密" if is_local_oa and not parsed["key"] else (
+                f"{parsed['key'][:6]}…{parsed['key'][-4:]}" if len(parsed["key"]) > 10 else "••••"
+            ),
         },
         "models": fetched_models,
         "test": test_res,

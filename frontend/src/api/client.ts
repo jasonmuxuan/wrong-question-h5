@@ -10,6 +10,11 @@ export function onToast(fn: Listener) {
   };
 }
 
+export function isEngineConfigError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /未配置|未填写.*(?:API Key|Token)|尚未登录|未检测到|auth\.json|本地免密/i.test(msg);
+}
+
 export function toast(text: string, kind: 'ok' | 'err' = 'ok') {
   const id = _tid++;
   listeners.forEach((fn) => fn({ id, text, kind }));

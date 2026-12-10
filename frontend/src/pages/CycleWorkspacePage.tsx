@@ -20,9 +20,10 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { apiDelete, apiGet, apiPatch, apiPost, toast, uploadWithProgress } from '../api/client';
+import { apiDelete, apiGet, apiPatch, apiPost, isEngineConfigError, toast, uploadWithProgress } from '../api/client';
 import { AutoTextarea } from '../components/AutoTextarea';
 import { MascotBot } from '../components/CartoonArt';
+import { EngineQuickSetupModal } from '../components/EngineQuickSetupModal';
 import { MathText } from '../components/MathText';
 import { QCardExportModal, type QCardExportTarget } from '../components/QCardExportModal';
 import type {
@@ -53,6 +54,7 @@ export function CycleWorkspacePage() {
   const [subject, setSubject] = useState('数学');
   const [busyMsg, setBusyMsg] = useState('');
   const [qcardTarget, setQcardTarget] = useState<QCardExportTarget | null>(null);
+  const [setupPrompt, setSetupPrompt] = useState<{ reason: string; purpose: 'cut' | 'parse'; retry?: () => void } | null>(null);
 
   // 手动框选画布状态（0~1000 归一化）
   const imgWrapRef = useRef<HTMLDivElement>(null);
@@ -179,6 +181,14 @@ export function CycleWorkspacePage() {
       toast(`汇总切题完成（${res.model || '默认'}）：处理 ${res.done_pages} 页，切出 ${res.total_cuts} 道题`);
       setTab('cut');
       refreshAll();
+    } catch (err) {
+      if (isEngineConfigError(err)) {
+        setSetupPrompt({
+          reason: err instanceof Error ? err.message : '切题引擎未配置',
+          purpose: 'cut',
+          retry: () => handleSummarizeCut(force),
+        });
+      }
     } finally {
       setBusyMsg('');
     }
@@ -201,6 +211,14 @@ export function CycleWorkspacePage() {
       toast(`已完成 ${res.count} 道错题的结构化与错因诊断`);
       setTab('wrong');
       refreshAll();
+    } catch (err) {
+      if (isEngineConfigError(err)) {
+        setSetupPrompt({
+          reason: err instanceof Error ? err.message : '错题结构化引擎未配置',
+          purpose: 'parse',
+          retry: () => handleStructureSelected(),
+        });
+      }
     } finally {
       setBusyMsg('');
     }
@@ -802,6 +820,18 @@ export function CycleWorkspacePage() {
       )}
 
       <QCardExportModal target={qcardTarget} onClose={() => setQcardTarget(null)} />
+      <EngineQuickSetupModal
+        open={Boolean(setupPrompt)}
+        reason={setupPrompt?.reason}
+        purpose={setupPrompt?.purpose || 'parse'}
+        onClose={() => setSetupPrompt(null)}
+        onResolved={() => {
+          if (setupPrompt?.purpose === 'cut') setCutEngine('');
+          else setParseEngine('');
+          const retry = setupPrompt?.retry;
+          if (retry) setTimeout(() => retry(), 120);
+        }}
+      />
     </div>
   );
 }

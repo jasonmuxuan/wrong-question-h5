@@ -108,14 +108,46 @@ def _merge(base: dict, patch: dict) -> dict:
     return out
 
 
+def _apply_env_defaults(s: dict) -> dict:
+    """支持通过环境变量预置引擎与 Key（便于 Windows 批处理/团队免配置分发）。"""
+    env_cut = (os.environ.get("WQH_DEFAULT_CUT_ENGINE") or "").strip()
+    env_parse = (os.environ.get("WQH_DEFAULT_PARSE_ENGINE") or "").strip()
+    if env_cut and not SETTINGS_PATH.exists():
+        s["default_cut_engine"] = env_cut
+    if env_parse and (not SETTINGS_PATH.exists() or s.get("default_parse_engine") in ("", "mock")):
+        s["default_parse_engine"] = env_parse
+
+    e = s.setdefault("engines", {})
+    oa = e.setdefault("openai_compat", {})
+    if not oa.get("api_key") and (os.environ.get("WQH_OPENAI_API_KEY") or "").strip():
+        oa["api_key"] = os.environ["WQH_OPENAI_API_KEY"].strip()
+    if (os.environ.get("WQH_OPENAI_BASE_URL") or "").strip() and oa.get("base_url") in ("", "https://api.openai.com/v1"):
+        oa["base_url"] = os.environ["WQH_OPENAI_BASE_URL"].strip()
+    if (os.environ.get("WQH_OPENAI_MODEL") or "").strip() and oa.get("model") in ("", "gpt-4o-mini"):
+        oa["model"] = os.environ["WQH_OPENAI_MODEL"].strip()
+
+    ga = e.setdefault("gemini_api", {})
+    if not ga.get("api_key") and (os.environ.get("WQH_GEMINI_API_KEY") or "").strip():
+        ga["api_key"] = os.environ["WQH_GEMINI_API_KEY"].strip()
+    if (os.environ.get("WQH_GEMINI_BASE_URL") or "").strip() and ga.get("base_url") in ("", "https://generativelanguage.googleapis.com"):
+        ga["base_url"] = os.environ["WQH_GEMINI_BASE_URL"].strip()
+    if (os.environ.get("WQH_GEMINI_MODEL") or "").strip() and ga.get("model") in ("", "gemini-2.5-flash"):
+        ga["model"] = os.environ["WQH_GEMINI_MODEL"].strip()
+
+    mc = e.setdefault("mineru_cloud", {})
+    if not mc.get("api_token") and (os.environ.get("WQH_MINERU_API_TOKEN") or "").strip():
+        mc["api_token"] = os.environ["WQH_MINERU_API_TOKEN"].strip()
+    return s
+
+
 def load_settings() -> dict:
     with _lock:
         if SETTINGS_PATH.exists():
             try:
-                return _merge(DEFAULT_SETTINGS, json.loads(SETTINGS_PATH.read_text("utf-8")))
+                return _apply_env_defaults(_merge(DEFAULT_SETTINGS, json.loads(SETTINGS_PATH.read_text("utf-8"))))
             except Exception:
                 pass
-        return copy.deepcopy(DEFAULT_SETTINGS)
+        return _apply_env_defaults(copy.deepcopy(DEFAULT_SETTINGS))
 
 
 def save_settings(patch: dict) -> dict:

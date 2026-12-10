@@ -211,9 +211,14 @@ class GeminiAPIEngine(VLMBaseEngine):
             raise EngineError(f"Gemini API 返回格式异常：{r.text[:300]}") from e
 
 
+def _is_local_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    return any(h in u for h in ("//127.0.0.1", "//localhost", "//[::1]", "//0.0.0.0"))
+
+
 class OpenAICompatEngine(VLMBaseEngine):
     name = "openai_compat"
-    label = "第三方 OpenAI 兼容视觉 API（Qwen-VL / GPT-4o / 豆包等）"
+    label = "第三方 OpenAI 兼容视觉 API（Qwen-VL / 智谱 / Ollama 等）"
     kind = "api"
 
     def __init__(self, conf: dict):
@@ -223,19 +228,24 @@ class OpenAICompatEngine(VLMBaseEngine):
         return str(self.conf.get("model") or "gpt-4o-mini")
 
     def configured(self):
+        base = str(self.conf.get("base_url") or "")
+        if _is_local_url(base):
+            return True, f"本地免密地址（{self.model_display()}）"
         ok = bool(self.conf.get("api_key"))
         return ok, "" if ok else "未填写 API Key"
 
     def _call(self, prompt: str, images: list[Path]) -> str:
-        if not self.conf.get("api_key"):
+        base = str(self.conf.get("base_url") or "")
+        api_key = str(self.conf.get("api_key") or "").strip()
+        if not api_key and not _is_local_url(base):
             raise EngineError("OpenAI 兼容 API 未填写 API Key")
         content: list[dict] = [{"type": "text", "text": prompt}]
         for p in images:
             mime, data = _b64(p)
             content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}})
         r = httpx.post(
-            f"{self.conf['base_url'].rstrip('/')}/chat/completions",
-            headers={"Authorization": f"Bearer {self.conf.get('api_key', '')}"},
+            f"{base.rstrip('/')}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key or 'ollama'}"},
             json={
                 "model": self.conf["model"],
                 "temperature": 0.1,
@@ -688,12 +698,14 @@ _CODEX_FALLBACKS = (
     "/usr/local/bin/codex",
     str(Path.home() / ".local" / "bin" / "codex"),
     str(Path.home() / ".codex" / "bin" / "codex"),
+    str(Path.home() / "AppData" / "Roaming" / "npm" / "codex.cmd"),
 )
 _AGY_FALLBACKS = (
     str(Path.home() / ".local" / "bin" / "agy"),
     str(Path.home() / ".gemini" / "antigravity-cli" / "bin" / "agy"),
     "/opt/homebrew/bin/agy",
     "/usr/local/bin/agy",
+    str(Path.home() / "AppData" / "Local" / "Programs" / "antigravity-cli" / "agy.exe"),
 )
 
 
@@ -766,8 +778,32 @@ def _read_agy_local_meta(cmd: str, refresh: bool = False) -> dict:
     }
 
 
+def _discover_ollama() -> dict:
+    """探测本机 Ollama（11434 端口，Windows/macOS 通用免 Key）。"""
+    try:
+        r = httpx.get("http://127.0.0.1:11434/api/tags", timeout=0.6)
+        if r.status_code != 200:
+            return {"installed": False, "base_url": "http://127.0.0.1:11434/v1", "models": [], "vision_models": []}
+        data = r.json()
+        models = [str(m.get("name") or "") for m in (data.get("models") or []) if m.get("name")]
+        vision = [
+            m
+            for m in models
+            if any(k in m.lower() for k in ("vl", "vision", "minicpm", "llava", "gemma3", "llama3.2", "internvl", "ocr"))
+        ]
+        return {
+            "installed": True,
+            "base_url": "http://127.0.0.1:11434/v1",
+            "models": models,
+            "vision_models": vision,
+            "recommended": (vision[0] if vision else (models[0] if models else "")),
+        }
+    except Exception:
+        return {"installed": False, "base_url": "http://127.0.0.1:11434/v1", "models": [], "vision_models": [], "recommended": ""}
+
+
 def discover_local_cli_engines(refresh: bool = False, conf: dict | None = None) -> dict:
-    """自动扫描本机 Codex CLI 与 Antigravity CLI 的安装、登录态与可用模型。"""
+    """自动扫描本机 Codex CLI、Antigravity CLI 与 Ollama 的安装、登录态与可用模型。"""
     conf = conf or {}
     codex_cmd = str((conf.get("codex_cli") or {}).get("command") or "codex")
     agy_cmd = str((conf.get("antigravity_cli") or {}).get("command") or "agy")
@@ -820,6 +856,7 @@ def discover_local_cli_engines(refresh: bool = False, conf: dict | None = None) 
             "detected_model": agy_meta["detected_model"],
             "available_models": agy_meta["available_models"],
         },
+        "ollama": _discover_ollama(),
     }
 
 

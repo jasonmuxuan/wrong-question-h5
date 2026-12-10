@@ -91,6 +91,20 @@ print('    已写入 WorkBuddy MCP 配置:', p)
 "@
 }
 
+Write-Host ""
+Write-Host "    [提示] 以后可直接双击 $InstallDir\启动错题周集H5.bat 启动服务" -ForegroundColor Green
+Write-Host "    [Windows 引擎建议] 在网页内可一键选「智谱免费 GLM-4V-Flash」(只贴1个Key) 或本地 Ollama 免Key使用，也可粘贴管理员分享口令 WQHCFG:..." -ForegroundColor Yellow
+
+$BatPath = Join-Path $InstallDir "启动错题周集H5.bat"
+@"
+@echo off
+chcp 65001 >nul
+cd /d "$BackendDir"
+start "" cmd /c "timeout /t 2 /nobreak >nul & start http://127.0.0.1:$Port/handouts"
+"$PyBin" -m app --lan --port $Port
+pause
+"@ | Set-Content -Path $BatPath -Encoding UTF8
+
 Start-Job -ScriptBlock {
   param($u)
   Start-Sleep -Seconds 2

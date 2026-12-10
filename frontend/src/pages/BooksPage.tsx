@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { BookOpen, CheckSquare, FileCode2, FileUp, History, Layers, Search, Sparkles, Square, Trash2, X } from 'lucide-react';
-import { apiDelete, apiGet, apiPost, toast, uploadWithProgress } from '../api/client';
+import { apiDelete, apiGet, apiPost, isEngineConfigError, toast, uploadWithProgress } from '../api/client';
 import { MascotBot } from '../components/CartoonArt';
+import { EngineQuickSetupModal } from '../components/EngineQuickSetupModal';
 import { MathText } from '../components/MathText';
 import { QCardExportModal, type QCardExportTarget } from '../components/QCardExportModal';
 import type { Book, BookParseBatch, BookParsedPageSummary, BookQuestion, EngineInfo, JobInfo } from '../api/types';
@@ -42,9 +43,14 @@ export function BooksPage() {
   const [activeJob, setActiveJob] = useState<JobInfo | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [qcardTarget, setQcardTarget] = useState<QCardExportTarget | null>(null);
+  const [setupPrompt, setSetupPrompt] = useState<{ reason: string; retry?: () => void } | null>(null);
 
   const booksQ = useQuery<Book[]>({ queryKey: ['books'], queryFn: () => apiGet('/api/books') });
   const enginesQ = useQuery<EngineInfo[]>({ queryKey: ['engines'], queryFn: () => apiGet('/api/engines') });
+  const settingsQ = useQuery<{ default_parse_engine: string }>({
+    queryKey: ['settings'],
+    queryFn: () => apiGet('/api/settings'),
+  });
 
   const books = booksQ.data || [];
   const activeBook = books.find((b) => b.id === selectedBookId) || books[0];
@@ -202,6 +208,13 @@ export function BooksPage() {
         } else {
           toast(res.message || '所选页均已拆题');
         }
+      } catch (err) {
+        if (isEngineConfigError(err)) {
+          setSetupPrompt({
+            reason: err instanceof Error ? err.message : '拆题引擎未配置',
+            retry: () => handleParsePages(all),
+          });
+        }
       } finally {
         setBusy('');
       }
@@ -226,10 +239,24 @@ export function BooksPage() {
       qc.invalidateQueries({ queryKey: ['book-questions'] });
       qc.invalidateQueries({ queryKey: ['book-parse-batches'] });
       qc.invalidateQueries({ queryKey: ['telemetry-summary'] });
+    } catch (err) {
+      if (isEngineConfigError(err)) {
+        setSetupPrompt({
+          reason: err instanceof Error ? err.message : '拆题引擎未配置',
+          retry: () => handleParsePages(all),
+        });
+      }
     } finally {
       setBusy('');
     }
   };
+
+  const defaultParseInfo = (enginesQ.data || []).find(
+    (e) => e.name === (engine || settingsQ.data?.default_parse_engine),
+  );
+  const needsEngineSetup = Boolean(
+    defaultParseInfo && (!defaultParseInfo.configured || defaultParseInfo.name === 'mock'),
+  );
 
   const isJobRunning = Boolean(activeJob && ['queued', 'running'].includes(activeJob.status));
   const parseTargetCount = validCheckedIds.length > 0 ? validCheckedIds.length : activeBook ? 1 : 0;
@@ -289,6 +316,28 @@ export function BooksPage() {
       </div>
 
       {busy && <div className="card p-3 bg-blue-50 border-blue-200 text-xs font-semibold text-brand">{busy}</div>}
+
+      {needsEngineSetup && defaultParseInfo && (
+        <div className="card p-3 bg-amber-50/90 border-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="text-amber-900">
+            {!defaultParseInfo.configured
+              ? `当前默认拆题引擎「${defaultParseInfo.label}」未配置（${defaultParseInfo.note || '未填写 API Key'}）`
+              : '当前默认拆题引擎为「内置演示 Mock」（仅生成样例题，正式拆教辅请切换真实引擎）'}
+          </div>
+          <button
+            onClick={() =>
+              setSetupPrompt({
+                reason: !defaultParseInfo.configured
+                  ? `当前默认引擎「${defaultParseInfo.label}」尚未配置：${defaultParseInfo.note || '未填 Key'}`
+                  : '请选择本机免费引擎，或粘贴国内平台免费视觉 Key（10 秒完成）',
+              })
+            }
+            className="btn btn-primary text-xs py-1 px-3"
+          >
+            10 秒配置 / 切换免费引擎
+          </button>
+        </div>
+      )}
 
       {activeJob && (
         <div
@@ -772,6 +821,17 @@ export function BooksPage() {
       </div>
 
       <QCardExportModal target={qcardTarget} onClose={() => setQcardTarget(null)} />
+      <EngineQuickSetupModal
+        open={Boolean(setupPrompt)}
+        reason={setupPrompt?.reason}
+        purpose="parse"
+        onClose={() => setSetupPrompt(null)}
+        onResolved={() => {
+          setEngine('');
+          const retry = setupPrompt?.retry;
+          if (retry) setTimeout(() => retry(), 120);
+        }}
+      />
     </div>
   );
 }
