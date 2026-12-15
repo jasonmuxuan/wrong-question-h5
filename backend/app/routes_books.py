@@ -9,12 +9,15 @@ from pathlib import Path
 
 from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from PIL import Image, ImageOps
 
-from . import db, jobs, matching, pdfutil, telemetry
+from . import db, matching, pdfutil, telemetry, workqueue
 from .config import CACHE_DIR, FILES_DIR, load_settings
 from .engines import get_engine
+from .engines.base import EngineError, QuotaExceeded
 
 router = APIRouter(prefix="/api")
+_PAPER = re.compile(r"试卷|月考|期中|期末|模拟|真题|测试|测评|评价|联考|考试|[中高]考")
 
 
 def _book(bid: int) -> dict:
@@ -60,13 +63,22 @@ def upload_book(
     subject: str = Form("数学"),
     grade: str = Form(""),
     edition: str = Form(""),
+    kind: str = Form(""),
 ):
-    if Path(file.filename or "").suffix.lower() != ".pdf":
-        raise HTTPException(400, "教辅只支持 PDF 文件")
+    ext = Path(file.filename or "").suffix.lower()
+    if ext != ".pdf" and ext not in pdfutil.IMAGE_EXT:
+        raise HTTPException(400, "只支持 PDF 或图片文件")
     d = FILES_DIR / "books"
     with tempfile.NamedTemporaryFile(dir=d, delete=False, suffix=".pdf") as tmp:
         shutil.copyfileobj(file.file, tmp, length=4 << 20)
         tmp_path = Path(tmp.name)
+    if ext != ".pdf":  # 图片转成单页 PDF，后面的流程一样
+        try:
+            with Image.open(tmp_path) as im:
+                ImageOps.exif_transpose(im).convert("RGB").save(tmp_path, "PDF", resolution=160.0)
+        except Exception as e:  # noqa: BLE001
+            tmp_path.unlink(missing_ok=True)
+            raise HTTPException(400, f"图片无法打开：{e}") from e
     sha = pdfutil.sha256_file(tmp_path)
     dup = db.q1("SELECT * FROM books WHERE sha256=?", sha)
     if dup:
@@ -84,6 +96,7 @@ def upload_book(
         "books",
         {
             "title": title or Path(file.filename or "未命名教辅").stem,
+            "kind": kind if kind in ("book", "paper") else ("paper" if _PAPER.search(title or file.filename or "") else "book"),
             "subject": subject or "数学",
             "grade": grade,
             "edition": edition,
@@ -112,6 +125,8 @@ def get_book(bid: int):
 def patch_book(bid: int, body: dict = Body(...)):
     b = _book(bid)
     data = {k: body[k] for k in ("title", "subject", "grade", "edition", "page_offset") if k in body}
+    if body.get("kind") in ("book", "paper"):
+        data["kind"] = body["kind"]
     db.update("books", bid, data)
     if "page_offset" in data:
         off = int(data["page_offset"] or 0)
@@ -123,6 +138,7 @@ def patch_book(bid: int, body: dict = Body(...)):
 @router.delete("/books/{bid}")
 def delete_book(bid: int):
     b = _book(bid)
+    workqueue.drop_group(f"book:{bid}")
     for r in db.q("SELECT id FROM book_questions WHERE book_id=?", bid):
         matching.unindex_question(r["id"])
     for t in ("book_questions", "book_pages", "book_toc", "book_parse_batches"):
@@ -342,169 +358,181 @@ def _resolve_target_pages(b: dict, body: dict) -> list[int]:
     return pages
 
 
-def _run_parse_book_pages(
-    b: dict,
-    pages: list[int],
-    eng,
-    run,
-    jid: int | None = None,
-    progress_offset: int = 0,
-    progress_total: int | None = None,
-    label_prefix: str = "",
-) -> int:
+def _mark_page(bid: int, pno: int, status: str, error: str, count: int) -> None:
+    db.execute(
+        "INSERT INTO book_pages(book_id, pdf_page, status, error, question_count, updated_at) VALUES(?,?,?,?,?,?) "
+        "ON CONFLICT(book_id, pdf_page) DO UPDATE SET status=excluded.status, error=excluded.error, "
+        "question_count=excluded.question_count, updated_at=excluded.updated_at",
+        bid,
+        pno,
+        status,
+        error[:300],
+        count,
+        db.now(),
+    )
+
+
+def _parse_one_page(b: dict, pno: int, eng, run) -> int:
+    """识别一页并入库，返回题数。题目、索引、页状态一次提交，中途失败不留半页。"""
     pdf_path = pdfutil.abs_path(b["rel_path"])
     dpi = int(load_settings().get("render_dpi", 160))
-    total_all = progress_total if progress_total is not None else len(pages)
-    total_qs = 0
-    for idx, pno in enumerate(pages, 1):
-        cur_step = progress_offset + idx
-        run.advance(cur_step, eng.model_display())
-        if jid is not None:
-            jobs.update(
-                jid,
-                progress=cur_step - 1,
-                total=total_all,
-                message=f"{label_prefix}正在拆解第 {pno} 页（{cur_step}/{total_all}）",
+    pimg = CACHE_DIR / "books" / str(b["id"]) / f"p{pno:04d}_{dpi}.png"
+    if not pimg.exists():
+        pdfutil.render_pdf_page(pdf_path, pno - 1, pimg, dpi=dpi)
+    txt = pdfutil.page_text(pdf_path, pno - 1) if b.get("has_text_layer") else ""
+    qs = eng.parse_book_page(pimg, b.get("subject") or "数学", txt)
+    run.record_usage(eng.last_usage, images=1)
+    if not db.q1("SELECT id FROM books WHERE id=? AND sha256 IS ?", b["id"], b["sha256"]):  # 编号会复用，比对内容
+        raise EngineError("这份文件已被删除")
+    rows = []
+    for qno, q in enumerate(qs, 1):
+        crop_rel = fig_rel = None
+        if q.get("bbox"):
+            cdst = FILES_DIR / "crops" / str(b["id"]) / f"p{pno}_q{qno}.png"
+            pdfutil.crop_bbox(pimg, q["bbox"], cdst)
+            crop_rel = pdfutil.rel(cdst)
+        if q.get("figure_bbox"):
+            fdst = FILES_DIR / "crops" / str(b["id"]) / f"p{pno}_q{qno}_fig.png"
+            pdfutil.crop_bbox(pimg, q["figure_bbox"], fdst, pad=6)
+            fig_rel = pdfutil.rel(fdst)
+        rows.append((q, crop_rel, fig_rel))
+    with db.tx():
+        for old in db.q("SELECT id FROM book_questions WHERE book_id=? AND pdf_page=?", b["id"], pno):
+            matching.unindex_question(old["id"])
+        db.execute("DELETE FROM book_questions WHERE book_id=? AND pdf_page=?", b["id"], pno)
+        for q, crop_rel, fig_rel in rows:
+            qid = db.insert(
+                "book_questions",
+                {
+                    "book_id": b["id"],
+                    "pdf_page": pno,
+                    "label": q["label"],
+                    "stem_text": q["stem_text"],
+                    "qtype": q["qtype"],
+                    "options": q.get("options") or [],
+                    "difficulty": q.get("difficulty") or 3,
+                    "knowledge_points": q.get("knowledge_points") or [],
+                    "answer_text": q.get("answer_text") or "",
+                    "analysis_text": q.get("analysis_text") or "",
+                    "bbox": q.get("bbox"),
+                    "figure_bbox": q.get("figure_bbox"),
+                    "crop_rel_path": crop_rel,
+                    "figure_rel_path": fig_rel,
+                    "chapter": q.get("chapter") or "",
+                    "verified": 0,
+                    "created_at": db.now(),
+                },
             )
-        pimg = CACHE_DIR / "books" / str(b["id"]) / f"p{pno:04d}_{dpi}.png"
-        if not pimg.exists():
-            pdfutil.render_pdf_page(pdf_path, pno - 1, pimg, dpi=dpi)
-        txt = pdfutil.page_text(pdf_path, pno - 1) if b.get("has_text_layer") else ""
-        try:
-            qs = eng.parse_book_page(pimg, b.get("subject") or "数学", txt)
-            run.record_usage(eng.last_usage, images=1)
-            for old in db.q("SELECT id FROM book_questions WHERE book_id=? AND pdf_page=?", b["id"], pno):
-                matching.unindex_question(old["id"])
-            db.execute("DELETE FROM book_questions WHERE book_id=? AND pdf_page=?", b["id"], pno)
-            for qno, q in enumerate(qs, 1):
-                crop_rel = None
-                if q.get("bbox"):
-                    cdst = FILES_DIR / "crops" / str(b["id"]) / f"p{pno}_q{qno}.png"
-                    pdfutil.crop_bbox(pimg, q["bbox"], cdst)
-                    crop_rel = pdfutil.rel(cdst)
-                fig_rel = None
-                if q.get("figure_bbox"):
-                    fdst = FILES_DIR / "crops" / str(b["id"]) / f"p{pno}_q{qno}_fig.png"
-                    pdfutil.crop_bbox(pimg, q["figure_bbox"], fdst, pad=6)
-                    fig_rel = pdfutil.rel(fdst)
-                qid = db.insert(
-                    "book_questions",
-                    {
-                        "book_id": b["id"],
-                        "pdf_page": pno,
-                        "label": q["label"],
-                        "stem_text": q["stem_text"],
-                        "qtype": q["qtype"],
-                        "options": q.get("options") or [],
-                        "difficulty": q.get("difficulty") or 3,
-                        "knowledge_points": q.get("knowledge_points") or [],
-                        "answer_text": q.get("answer_text") or "",
-                        "analysis_text": q.get("analysis_text") or "",
-                        "bbox": q.get("bbox"),
-                        "figure_bbox": q.get("figure_bbox"),
-                        "crop_rel_path": crop_rel,
-                        "figure_rel_path": fig_rel,
-                        "chapter": q.get("chapter") or "",
-                        "verified": 0,
-                        "created_at": db.now(),
-                    },
-                )
-                matching.index_question(qid, q["stem_text"], q.get("knowledge_points") or [], q.get("chapter") or "")
-                total_qs += 1
-            db.execute(
-                "INSERT INTO book_pages(book_id, pdf_page, status, error, question_count, updated_at) VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(book_id, pdf_page) DO UPDATE SET status=excluded.status, error='', question_count=excluded.question_count, updated_at=excluded.updated_at",
-                b["id"],
-                pno,
-                "done",
-                "",
-                len(qs),
-                db.now(),
-            )
-        except Exception as e:  # noqa: BLE001
-            db.execute(
-                "INSERT INTO book_pages(book_id, pdf_page, status, error, question_count, updated_at) VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(book_id, pdf_page) DO UPDATE SET status='failed', error=excluded.error, updated_at=excluded.updated_at",
-                b["id"],
-                pno,
-                "failed",
-                str(e)[:300],
-                0,
-                db.now(),
-            )
-    return total_qs
+            matching.index_question(qid, q["stem_text"], q.get("knowledge_points") or [], q.get("chapter") or "")
+        _mark_page(b["id"], pno, "done", "", len(rows))
+    return len(rows)
 
 
-def _parse_pages(b: dict, pages: list[int], engine_name: str | None = None, jid: int | None = None) -> dict:
-    eng = get_engine(engine_name, purpose="parse")
+def _parse_engine(name: str | None):
+    eng = get_engine(name, purpose="parse")
     ok, err = eng.configured()
     if not ok:
         raise HTTPException(400, f"拆题引擎 {eng.label} 未配置：{err}")
-    with telemetry.track_run("教辅PDF拆题", eng.name, eng.label, eng.model_display(), total_items=len(pages)) as run:
-        total_qs = _run_parse_book_pages(b, pages, eng, run, jid=jid)
-    _record_parse_batch(b["id"], pages, total_qs, eng)
-    if jid is not None:
-        jobs.update(jid, progress=len(pages), total=len(pages), message="教辅拆题完成")
-    return {"pages": len(pages), "questions": total_qs}
+    return eng
+
+
+def _run_unit(unit: dict, job: dict, eng, run) -> dict:
+    b = db.q1("SELECT * FROM books WHERE id=?", unit["ref_id"])
+    if not b:
+        raise EngineError("这份文件已被删除")
+    return {"count": _parse_one_page(b, unit["page_no"], eng, run)}
+
+
+def _unit_failed(unit: dict, job: dict, msg: str, engine: str) -> None:
+    if db.q1("SELECT id FROM books WHERE id=?", unit["ref_id"]):
+        # 重拆失败时，原来已拆好的题还在，不改成失败
+        if not db.q1("SELECT 1 x FROM book_pages WHERE book_id=? AND pdf_page=? AND status='done'", unit["ref_id"], unit["page_no"]):
+            _mark_page(unit["ref_id"], unit["page_no"], "failed", msg, 0)
+
+
+def _finish_parse(job: dict, units: list[dict]) -> tuple[dict, str]:
+    eng = get_engine((job.get("payload") or {}).get("engine"), purpose="parse")
+    recorded = set((job.get("result") or {}).get("recorded") or [])
+    results, total_qs, total_pages = [], 0, 0
+    for bid in dict.fromkeys(u["ref_id"] for u in units):
+        mine = [u for u in units if u["ref_id"] == bid and u["status"] == "done"]
+        n = sum(int((u.get("result") or {}).get("count") or 0) for u in mine)
+        fresh = [u for u in mine if u["id"] not in recorded]  # 重试后再次收尾时，不重复记录上次的页
+        if fresh and db.q1("SELECT id FROM books WHERE id=?", bid):
+            _record_parse_batch(bid, [u["page_no"] for u in fresh], sum(int((u.get("result") or {}).get("count") or 0) for u in fresh), eng)
+        results.append({"book_id": bid, "title": next(u["title"] for u in units if u["ref_id"] == bid), "pages": len(mine), "questions": n})
+        total_qs += n
+        total_pages += len(mine)
+    failed = sum(u["status"] == "failed" for u in units)
+    msg = f"拆完 {total_pages} 页，入库 {total_qs} 题" + (f"，{failed} 页失败" if failed else "")
+    return (
+        {"books": len(results), "pages": total_pages, "questions": total_qs, "failed": failed, "results": results,
+         "recorded": [u["id"] for u in units if u["status"] == "done"]},
+        msg,
+    )
+
+
+_handler = workqueue.Handler("parse", "多本教辅批量拆题", _run_unit, _finish_parse, _unit_failed)
+workqueue.HANDLERS["books_batch_parse"] = _handler
+workqueue.HANDLERS["book_parse"] = _handler
+
+
+def _parse_now(plan: list[tuple[dict, list[int]]], eng) -> dict:
+    """同步逐页处理，供脚本和测试调用；页面上一律走并行队列。"""
+    total = sum(len(ps) for _, ps in plan)
+    results, step, errors = [], 0, []
+    with telemetry.track_run("多本教辅批量拆题", eng.name, eng.label, eng.model_display(), total_items=total) as run:
+        for b, ps in plan:
+            qs, ok = 0, []
+            for pno in ps:
+                step += 1
+                run.advance(step, eng.model_display())
+                try:
+                    qs += _parse_one_page(b, pno, eng, run)
+                    ok.append(pno)
+                except Exception as e:  # noqa: BLE001
+                    errors.append(str(e)[:300])
+                    _unit_failed({"ref_id": b["id"], "page_no": pno}, {}, errors[-1], eng.name)
+                    if isinstance(e, QuotaExceeded):
+                        raise HTTPException(429, errors[-1]) from e
+            _record_parse_batch(b["id"], ok, qs, eng)
+            results.append({"book_id": b["id"], "title": b["title"], "pages": len(ps), "questions": qs})
+        run.error = f"{len(errors)} 页失败：{errors[0]}" if errors else ""
+    return {"books": len(plan), "pages": total, "questions": sum(r["questions"] for r in results), "failed": len(errors), "results": results}
+
+
+def _start_parse(kind: str, ref: tuple[str, int], plan: list[tuple[dict, list[int]]], body: dict) -> dict:
+    eng = _parse_engine(body.get("engine"))
+    if not body.get("async"):
+        return _parse_now(plan, eng)
+    # 已经在排队或处理中的页不重复提交
+    plan = [(b, [p for p in ps if p not in workqueue.pending_pages(f"book:{b['id']}")]) for b, ps in plan]
+    plan = [(b, ps) for b, ps in plan if ps]
+    units = [{"group_key": f"book:{b['id']}", "title": b["title"], "ref_id": b["id"], "page_no": p} for b, ps in plan for p in ps]
+    if not units:
+        return {"books": 0, "pages": 0, "questions": 0, "message": "这些页已经在处理中"}
+    jid = workqueue.submit(kind, *ref, units, eng.name, {"book_ids": [b["id"] for b, _ in plan]})
+    return {"job_id": jid, "queued_books": len(plan), "queued_pages": len(units)}
 
 
 @router.post("/books/batch-parse")
 def batch_parse_books(body: dict = Body(default={})):
-    raw_ids = [int(x) for x in (body.get("book_ids") or [])]
+    """books: [{id, pages}] 可给每份指定页码；或 book_ids + 统一的 pages / all。"""
+    per = {int(x["id"]): str(x.get("pages") or "") for x in (body.get("books") or []) if x.get("id")}
+    raw_ids = list(per) or [int(x) for x in (body.get("book_ids") or [])]
     if not raw_ids:
         raise HTTPException(400, "请先选择至少一本教辅")
-    eng = get_engine(body.get("engine"), purpose="parse")
-    ok, err = eng.configured()
-    if not ok:
-        raise HTTPException(400, f"拆题引擎 {eng.label} 未配置：{err}")
-
-    books = [_book(bid) for bid in dict.fromkeys(raw_ids)]
-    plan = [(b, _resolve_target_pages(b, body)) for b in books]
-    active_plan = [(b, ps) for b, ps in plan if ps]
-    total_pages = sum(len(ps) for _, ps in active_plan)
-    if total_pages == 0:
-        return {"books": len(books), "pages": 0, "questions": 0, "results": [], "message": "所选教辅的目标页均已拆题"}
-
-    def _run_batch(jid: int | None = None) -> dict:
-        total_qs = 0
-        offset = 0
-        results = []
-        with telemetry.track_run("多本教辅批量拆题", eng.name, eng.label, eng.model_display(), total_items=total_pages) as run:
-            for b, ps in active_plan:
-                q_cnt = _run_parse_book_pages(
-                    b,
-                    ps,
-                    eng,
-                    run,
-                    jid=jid,
-                    progress_offset=offset,
-                    progress_total=total_pages,
-                    label_prefix=f"《{b['title']}》",
-                )
-                offset += len(ps)
-                total_qs += q_cnt
-                _record_parse_batch(b["id"], ps, q_cnt, eng)
-                results.append({"book_id": b["id"], "title": b["title"], "pages": len(ps), "questions": q_cnt})
-        if jid is not None:
-            jobs.update(
-                jid,
-                progress=total_pages,
-                total=total_pages,
-                message=f"已完成 {len(active_plan)} 本教辅拆题，共 {total_pages} 页、入库 {total_qs} 题",
-            )
-        return {"books": len(active_plan), "pages": total_pages, "questions": total_qs, "results": results}
-
-    if body.get("async"):
-        jid = jobs.submit(
-            "books_batch_parse",
-            "books",
-            0,
-            _run_batch,
-            payload={"book_ids": [b["id"] for b, _ in active_plan]},
-            total=total_pages,
-        )
-        return {"job_id": jid, "queued_books": len(active_plan), "queued_pages": total_pages}
-    return _run_batch()
+    plan = []
+    for bid in dict.fromkeys(raw_ids):
+        b = _book(bid)
+        spec = {**body, "pages": per[bid], "all": not per[bid].strip()} if per else body
+        if per and per[bid].strip() and not _expand_pages(per[bid], b["page_count"]):
+            raise HTTPException(400, f"《{b['title']}》的页码“{per[bid]}”不对，应写成 1-20 或 3,5,8")
+        plan.append((b, _resolve_target_pages(b, spec)))
+    plan = [(b, ps) for b, ps in plan if ps]
+    if not plan:
+        return {"books": len(raw_ids), "pages": 0, "questions": 0, "results": [], "message": "所选教辅的目标页均已拆题"}
+    return _start_parse("books_batch_parse", ("books", 0), plan, body)
 
 
 @router.post("/books/{bid}/parse")
@@ -513,10 +541,7 @@ def parse_book(bid: int, body: dict = Body(default={})):
     pages = _resolve_target_pages(b, body)
     if not pages:
         return {"pages": 0, "questions": 0, "message": "所选页均已拆题"}
-    if body.get("async"):
-        jid = jobs.submit("book_parse", "book", bid, lambda j: _parse_pages(b, pages, body.get("engine"), j), total=len(pages))
-        return {"job_id": jid, "queued_pages": len(pages)}
-    return _parse_pages(b, pages, body.get("engine"))
+    return _start_parse("book_parse", ("book", bid), [(b, pages)], body)
 
 
 @router.get("/book-questions")

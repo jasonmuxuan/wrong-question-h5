@@ -256,18 +256,16 @@ class DoclingEngine(QuestionPipelineAdapter):
 
         vlm = get_configured_vlm()
         if vlm is not None:
-            try:
-                res = vlm.structure_and_diagnose(
-                    cut_image,
-                    subject,
-                    note=f"{note}\nDocling 本地提取参考文本：{extracted[:800]}" if extracted else note,
-                )
-                self.last_usage = vlm.last_usage
-                if grouped and grouped[0].get("figure_bbox") and not res.get("figure_bbox"):
-                    res["figure_bbox"] = grouped[0]["figure_bbox"]
-                return res
-            except Exception:
-                pass
+            # 视觉模型出错就如实报失败，不用固定套话冒充错因分析
+            res = vlm.structure_and_diagnose(
+                cut_image,
+                subject,
+                note=f"{note}\nDocling 本地提取参考文本：{extracted[:800]}" if extracted else note,
+            )
+            self.last_usage = vlm.last_usage
+            if grouped and grouped[0].get("figure_bbox") and not res.get("figure_bbox"):
+                res["figure_bbox"] = grouped[0]["figure_bbox"]
+            return res
 
         self.last_usage = {"model": self.model_display(), "input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
         g0 = grouped[0] if grouped else {}

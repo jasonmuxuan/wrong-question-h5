@@ -1,17 +1,21 @@
-import { NavLink, Outlet } from 'react-router-dom';
-import { BookOpen, Camera, FileSpreadsheet, Layers, Settings } from 'lucide-react';
+import { NavLink, Outlet, useLocation } from 'react-router-dom';
+import { BookOpen, Camera, FileSpreadsheet, Layers, Orbit, Settings, Users } from 'lucide-react';
 import { MascotBot, NeonDividerChip } from './CartoonArt';
 import { TelemetryBar } from './TelemetryBar';
 
 const NAVS = [
   { to: '/', label: '周集切题', icon: Layers, accent: 'from-cyan-400 to-blue-500' },
   { to: '/collect', label: '三端H5', icon: Camera, accent: 'from-pink-400 to-violet-500' },
-  { to: '/books', label: '教辅拆题', icon: BookOpen, accent: 'from-emerald-400 to-teal-500' },
+  { to: '/books', label: '教辅与试卷', icon: BookOpen, accent: 'from-emerald-400 to-teal-500' },
+  { to: '/students', label: '学生名册', icon: Users, accent: 'from-sky-400 to-indigo-500' },
   { to: '/handouts', label: '搜题排版', icon: FileSpreadsheet, accent: 'from-amber-400 to-orange-500' },
   { to: '/settings', label: '引擎定时', icon: Settings, accent: 'from-violet-400 to-indigo-500' },
+  { to: '/nebula', label: '知识星云', icon: Orbit, accent: 'from-rose-400 to-violet-500' },
 ];
 
 export function Layout() {
+  // 星云是满屏画布，不套内容宽度限制，也不显示算力条
+  const immersive = /^\/nebula\/?$/.test(useLocation().pathname);
   return (
     <div className="min-h-screen flex flex-col md:flex-row">
       {/* 桌面端深空霓虹卡通侧边栏 */}
@@ -75,15 +79,21 @@ export function Layout() {
       </aside>
 
       {/* 主内容区 */}
-      <main className="flex-1 min-w-0 pb-24 md:pb-8">
-        <div className="max-w-6xl mx-auto p-3 sm:p-5">
-          <TelemetryBar />
+      {immersive ? (
+        <main className="flex-none md:flex-1 min-w-0 bg-[#070b1a] h-[100dvh] pb-20 md:pb-0 md:sticky md:top-0">
           <Outlet />
-        </div>
-      </main>
+        </main>
+      ) : (
+        <main className="flex-1 min-w-0 pb-24 md:pb-8">
+          <div className="max-w-6xl mx-auto p-3 sm:p-5">
+            <TelemetryBar />
+            <Outlet />
+          </div>
+        </main>
+      )}
 
       {/* 手机端悬浮霓虹胶囊导航栏 */}
-      <nav className="md:hidden fixed bottom-2 left-3 right-3 z-30 bg-[#0f172a]/95 backdrop-blur-md border-2 border-cyan-400/40 rounded-3xl shadow-neon-blue grid grid-cols-5 h-16 px-1.5">
+      <nav className="md:hidden fixed bottom-2 left-3 right-3 z-30 bg-[#0f172a]/95 backdrop-blur-md border-2 border-cyan-400/40 rounded-3xl shadow-neon-blue grid grid-cols-7 h-16 px-1.5">
         {NAVS.map((n) => (
           <NavLink
             key={n.to}

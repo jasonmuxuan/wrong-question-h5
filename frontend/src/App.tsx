@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Layout } from './components/Layout';
@@ -7,6 +8,11 @@ import { H5CollectPage } from './pages/H5CollectPage';
 import { BooksPage } from './pages/BooksPage';
 import { HandoutComposePage } from './pages/HandoutComposePage';
 import { SettingsPage } from './pages/SettingsPage';
+import { StudentDetailPage } from './pages/StudentDetailPage';
+import { StudentsPage } from './pages/StudentsPage';
+
+// 星云画布只有这一页用到，单独分包
+const NebulaPage = lazy(() => import('./pages/NebulaPage'));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -37,9 +43,19 @@ export function App() {
             <Route path="/" element={<CycleWorkspacePage />} />
             <Route path="/collect" element={<H5CollectPage />} />
             <Route path="/books" element={<BooksPage />} />
+            <Route path="/students" element={<StudentsPage />} />
+            <Route path="/students/:id" element={<StudentDetailPage />} />
             <Route path="/handouts" element={<HandoutComposePage />} />
             <Route path="/handouts/:id" element={<HandoutComposePage />} />
             <Route path="/settings" element={<SettingsPage />} />
+            <Route
+              path="/nebula"
+              element={
+                <Suspense fallback={<div className="p-6 text-slate-300">正在打开知识星云…</div>}>
+                  <NebulaPage />
+                </Suspense>
+              }
+            />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
         </Routes>

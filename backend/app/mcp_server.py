@@ -163,10 +163,11 @@ def _tool_overview(_args: dict) -> dict:
 def _tool_list_cycles(args: dict) -> dict:
     class_id = args.get("class_id")
     classes = db.q("SELECT * FROM classes ORDER BY id DESC")
+    cols = "id, class_id, name, student_no, note"  # 电话不给 AI
     students = (
-        db.q("SELECT * FROM students WHERE class_id=? ORDER BY id", int(class_id))
+        db.q(f"SELECT {cols} FROM students WHERE class_id=? ORDER BY id", int(class_id))
         if class_id is not None
-        else db.q("SELECT * FROM students ORDER BY id")
+        else db.q(f"SELECT {cols} FROM students ORDER BY id")
     )
     cycles_sql = "SELECT * FROM cycles WHERE class_id=? ORDER BY id DESC" if class_id is not None else "SELECT * FROM cycles ORDER BY id DESC"
     cycles = db.q(cycles_sql, *([int(class_id)] if class_id is not None else []))

@@ -26,6 +26,8 @@ class RunTracker:
         self.output_tokens: int | None = None
         self.total_tokens: int | None = None
         self.started_at = time.time()
+        self.failed = False
+        self.error = ""  # 未抛异常但有部分失败时写入原因
 
     def advance(self, idx: int, model: str | None = None) -> None:
         self.current_item = idx
@@ -38,17 +40,17 @@ class RunTracker:
                     _active[self.run_id]["model"] = model
 
     def record_usage(self, usage: dict | None, images: int = 0) -> None:
-        self.image_count += images
-        if not usage:
-            return
-        if usage.get("model"):
-            self.model = str(usage["model"])
-        for field in ("input_tokens", "output_tokens", "total_tokens"):
-            val = usage.get(field)
-            if val is not None:
-                cur = getattr(self, field) or 0
-                setattr(self, field, cur + int(val))
-        with _lock:
+        with _lock:  # 并行处理时多个线程会同时累加
+            self.image_count += images
+            if not usage:
+                return
+            if usage.get("model"):
+                self.model = str(usage["model"])
+            for field in ("input_tokens", "output_tokens", "total_tokens"):
+                val = usage.get(field)
+                if val is not None:
+                    cur = getattr(self, field) or 0
+                    setattr(self, field, cur + int(val))
             if self.run_id in _active:
                 _active[self.run_id]["model"] = self.model
                 _active[self.run_id]["total_tokens"] = self.total_tokens
@@ -74,6 +76,9 @@ def track_run(task_label: str, engine: str, engine_label: str, model: str, total
     err_msg = ""
     try:
         yield tracker
+        err_msg = tracker.error[:300]
+        if tracker.failed:
+            status = "failed"
     except Exception as e:
         status = "failed"
         err_msg = str(e)[:300]

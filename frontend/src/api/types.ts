@@ -17,6 +17,77 @@ export interface Student {
   class_id: number;
   class_name?: string;
   note: string;
+  student_no: string;
+  phone?: string;
+  phone_masked: string;
+  wrong_count: number;
+  practice_count: number;
+  practice_ok: number;
+  page_count: number;
+}
+
+export interface QueueUnit {
+  id: number;
+  page: number;
+  status: 'queued' | 'running' | 'done' | 'failed';
+  retrying: boolean;
+  error: string;
+}
+
+export interface QueueJob {
+  id: number;
+  kind: string;
+  ref_id: number;
+  status: JobInfo['status'];
+  progress: number;
+  total: number;
+  message: string;
+  error: string | null;
+  pause_reason: '' | 'quota' | 'manual' | 'restart';
+  engine: string;
+  groups: { key: string; title: string; questions: number; units: QueueUnit[] }[];
+}
+
+export interface QueueSnapshot {
+  concurrency: number;
+  limit: number;
+  running: number;
+  avg_seconds: number | null;
+  jobs: QueueJob[];
+}
+
+export interface Assignment {
+  id: number;
+  file: string;
+  page_no: number;
+  url: string;
+  width: number;
+  height: number;
+  name_read: string;
+  no_read: string;
+  name_bbox: [number, number, number, number] | null;
+  status: '' | 'auto' | 'manual' | 'need';
+  reason: string;
+  code: string;
+  student_id: number | null;
+  student_name: string;
+  student_no: string;
+  candidates: number[];
+  blank_after: number[];
+}
+
+export type PracticeStatus = 'todo' | 'weak' | 'ok';
+
+export interface PracticeRecord {
+  source_key: string;
+  title: string;
+  stem_text: string;
+  options: string[];
+  answer_text: string;
+  analysis_text: string;
+  crop_url: string | null;
+  status: PracticeStatus;
+  recorded: boolean;
 }
 
 export interface CycleCounts {
@@ -107,6 +178,7 @@ export interface WrongItem {
   figure_url: string | null;
   handwritten_summary: string;
   correct_answer?: string;
+  solution_analysis?: string;
   error_tags: string[];
   error_analysis: string;
   teach_tip: string;
@@ -119,6 +191,7 @@ export interface WrongItem {
 
 export interface Book {
   id: number;
+  kind: 'book' | 'paper';
   title: string;
   subject: string;
   grade: string;
@@ -281,10 +354,11 @@ export interface BookParsedPageSummary {
 export interface JobInfo {
   id: number;
   kind: string;
-  status: 'queued' | 'running' | 'done' | 'failed' | 'canceled';
+  status: 'queued' | 'running' | 'paused' | 'done' | 'failed' | 'canceled';
   progress: number;
   total: number;
   message: string;
   error?: string | null;
+  pause_reason?: string;
   result?: Record<string, unknown> | null;
 }

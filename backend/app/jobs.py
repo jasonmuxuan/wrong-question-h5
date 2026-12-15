@@ -5,6 +5,7 @@ import logging
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 from . import db
 
@@ -16,6 +17,37 @@ _lock = threading.Lock()
 
 class JobCanceled(Exception):
     pass
+
+
+class Busy(Exception):
+    """同一对象的同类任务正在执行。"""
+
+
+_claimed: set[str] = set()
+
+
+def claim(key: str) -> bool:
+    """占用一个任务键；已被占用返回 False。用完必须 release。"""
+    with _lock:
+        if key in _claimed:
+            return False
+        _claimed.add(key)
+        return True
+
+
+def release(key: str) -> None:
+    with _lock:
+        _claimed.discard(key)
+
+
+@contextmanager
+def exclusive(key: str, busy_msg: str):
+    if not claim(key):
+        raise Busy(busy_msg)
+    try:
+        yield
+    finally:
+        release(key)
 
 
 def is_canceled(jid: int) -> bool:
@@ -42,22 +74,30 @@ def update(jid: int, **fields) -> None:
     db.update("jobs", jid, fields)
 
 
-def submit(kind: str, ref_type: str, ref_id: int, fn, payload: dict | None = None, total: int = 0) -> int:
-    jid = db.insert(
-        "jobs",
-        {
-            "kind": kind,
-            "status": "queued",
-            "progress": 0,
-            "total": total,
-            "message": "等待执行",
-            "payload": payload or {},
-            "ref_type": ref_type,
-            "ref_id": ref_id,
-            "created_at": db.now(),
-            "updated_at": db.now(),
-        },
-    )
+def submit(kind: str, ref_type: str, ref_id: int, fn, payload: dict | None = None, total: int = 0, exclusive_key: str = "", busy_msg: str = "该任务正在执行") -> int:
+    """提交后台任务。给了 exclusive_key 时，同键任务未结束前再次提交会抛 Busy。"""
+    if exclusive_key and not claim(exclusive_key):
+        raise Busy(busy_msg)
+    try:
+        jid = db.insert(
+            "jobs",
+            {
+                "kind": kind,
+                "status": "queued",
+                "progress": 0,
+                "total": total,
+                "message": "等待执行",
+                "payload": payload or {},
+                "ref_type": ref_type,
+                "ref_id": ref_id,
+                "created_at": db.now(),
+                "updated_at": db.now(),
+            },
+        )
+    except Exception:
+        if exclusive_key:
+            release(exclusive_key)
+        raise
 
     def _run():
         try:
@@ -88,6 +128,8 @@ def submit(kind: str, ref_type: str, ref_id: int, fn, payload: dict | None = Non
         finally:
             with _lock:
                 _canceled.discard(jid)
+            if exclusive_key:
+                release(exclusive_key)
 
     _pool.submit(_run)
     return jid

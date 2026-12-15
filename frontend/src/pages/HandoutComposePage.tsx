@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowDown,
@@ -33,8 +33,11 @@ export function HandoutComposePage() {
   const { id } = useParams();
   const navigate = useNavigate();
   const qc = useQueryClient();
+  // 从知识星云带过来的错题：只为这几道配题，由用户点击后才生成
+  const [params, setParams] = useSearchParams();
+  const focusWrongIds = (params.get('wrong_item_ids') || '').split(',').map(Number).filter((n) => n > 0);
 
-  const [cycleId, setCycleId] = useState<string>('');
+  const [cycleId, setCycleId] = useState<string>(params.get('cycle_id') || '');
   const [groupMode, setGroupMode] = useState<'by_knowledge' | 'by_student' | 'flat'>('by_knowledge');
   const [selectedBookIds, setSelectedBookIds] = useState<number[]>([]);
   const [matchStrategy, setMatchStrategy] = useState<'best' | 'priority' | 'balanced'>('best');
@@ -198,11 +201,12 @@ export function HandoutComposePage() {
     try {
       const h = await apiPost<Handout>('/api/handouts/compose', {
         cycle_id: cid,
+        ...(focusWrongIds.length > 0 && { wrong_item_ids: focusWrongIds }),
         group_mode: groupMode,
         book_ids: selectedBookIds,
         match_strategy: matchStrategy,
         match_threshold: matchThreshold,
-        save_cycle_books: true,
+        save_cycle_books: focusWrongIds.length === 0,
       });
       const matchedCount = (h.items || []).filter((x) => x.origin === 'book_match').length;
       toast(
@@ -312,6 +316,7 @@ export function HandoutComposePage() {
               onChange={(e) => {
                 syncedCycleRef.current = null;
                 setCycleId(e.target.value);
+                if (focusWrongIds.length > 0) setParams({});
               }}
               className="input w-auto text-xs"
             >
@@ -332,6 +337,15 @@ export function HandoutComposePage() {
             </button>
           </div>
         </div>
+
+        {focusWrongIds.length > 0 && (
+          <div className="flex flex-wrap items-center gap-3 rounded-2xl bg-violet-50 text-violet-900 border border-violet-200 px-3 py-2 text-sm">
+            <span>只为从知识星云选的 {focusWrongIds.length} 道错题配题，点“按所选教辅生成新讲义”开始。</span>
+            <button type="button" onClick={() => setParams({})} className="font-semibold underline underline-offset-2">
+              改为整个周期
+            </button>
+          </div>
+        )}
 
         {/* 作业 <-> 教辅 一对多对应与匹配机制设置 */}
         <div className="rounded-2xl bg-subtle/80 border border-border-light p-3 space-y-2.5">

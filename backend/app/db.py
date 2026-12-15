@@ -4,7 +4,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 
 from .config import DB_PATH
 
@@ -20,6 +21,7 @@ JSON_FIELDS = {
     "custom_options",
     "book_ids",
     "pages_json",
+    "name_bbox",
 }
 
 SCHEMA = """
@@ -149,6 +151,22 @@ CREATE TABLE IF NOT EXISTS wrong_items(
   updated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_wrong_cycle ON wrong_items(cycle_id);
+CREATE TABLE IF NOT EXISTS wrong_item_kps(
+  id INTEGER PRIMARY KEY,
+  wrong_item_id INTEGER NOT NULL,
+  course TEXT NOT NULL,
+  kp_path TEXT NOT NULL,
+  kp_name TEXT NOT NULL,
+  is_primary INTEGER DEFAULT 1,
+  source TEXT DEFAULT 'ai',
+  status TEXT DEFAULT 'confirmed',
+  created_at TEXT,
+  UNIQUE(wrong_item_id, course, kp_path)
+);
+CREATE INDEX IF NOT EXISTS ix_wik_kp ON wrong_item_kps(course, kp_path);
+-- 错题 id 会被 SQLite 复用，任何途径删除错题都必须同时清掉知识点关联
+CREATE TRIGGER IF NOT EXISTS trg_wrong_items_del_kps AFTER DELETE ON wrong_items
+BEGIN DELETE FROM wrong_item_kps WHERE wrong_item_id=OLD.id; END;
 
 CREATE TABLE IF NOT EXISTS books(
   id INTEGER PRIMARY KEY,
@@ -284,6 +302,53 @@ CREATE TABLE IF NOT EXISTS jobs(
   created_at TEXT,
   updated_at TEXT
 );
+-- 并行队列：一页（或一题）一条
+CREATE TABLE IF NOT EXISTS work_units(
+  id INTEGER PRIMARY KEY,
+  job_id INTEGER NOT NULL,
+  group_key TEXT NOT NULL,
+  title TEXT DEFAULT '',
+  ref_id INTEGER,
+  page_no INTEGER DEFAULT 0,
+  status TEXT DEFAULT 'queued',
+  attempts INTEGER DEFAULT 0,
+  not_before REAL DEFAULT 0,
+  error TEXT DEFAULT '',
+  result TEXT DEFAULT '{}',
+  duration_ms INTEGER DEFAULT 0,
+  created_at TEXT,
+  updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_units_job ON work_units(job_id, status);
+CREATE INDEX IF NOT EXISTS ix_units_status ON work_units(status, group_key);
+-- 学生做举一反三的情况，跟着错题走；学生由错题决定，改归属时不用另外搬
+CREATE TABLE IF NOT EXISTS student_practice(
+  id INTEGER PRIMARY KEY,
+  wrong_item_id INTEGER NOT NULL,
+  source_key TEXT NOT NULL,
+  title TEXT DEFAULT '',
+  stem_text TEXT DEFAULT '',
+  options TEXT DEFAULT '[]',
+  answer_text TEXT DEFAULT '',
+  analysis_text TEXT DEFAULT '',
+  status TEXT DEFAULT 'todo',
+  created_at TEXT,
+  updated_at TEXT,
+  UNIQUE(wrong_item_id, source_key)
+);
+-- 学生编号会被复用，删学生时必须把名下内容改成未指定，否则会算到新学生头上
+CREATE TRIGGER IF NOT EXISTS trg_students_del AFTER DELETE ON students
+BEGIN
+  UPDATE pages SET student_id=NULL, match_status='need', match_reason='' WHERE student_id=OLD.id;
+  UPDATE question_cuts SET student_id=NULL WHERE student_id=OLD.id;
+  UPDATE wrong_items SET student_id=NULL WHERE student_id=OLD.id;
+  UPDATE uploads SET student_id=NULL WHERE student_id=OLD.id;
+END;
+-- 页编号同样会复用，删页后错题不能再指向它
+CREATE TRIGGER IF NOT EXISTS trg_pages_del AFTER DELETE ON pages
+BEGIN UPDATE wrong_items SET page_id=NULL WHERE page_id=OLD.id; END;
+CREATE TRIGGER IF NOT EXISTS trg_wrong_items_del_practice AFTER DELETE ON wrong_items
+BEGIN DELETE FROM student_practice WHERE wrong_item_id=OLD.id; END;
 CREATE TABLE IF NOT EXISTS engine_runs(
   id INTEGER PRIMARY KEY,
   task_label TEXT DEFAULT '',
@@ -329,6 +394,26 @@ def now() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def ago(hours: float) -> str:
+    return (datetime.now(timezone.utc).astimezone() - timedelta(hours=hours)).isoformat(timespec="seconds")
+
+
+@contextmanager
+def tx():
+    """把多条写入合成一次提交；已在事务里时直接并入外层。"""
+    c = conn()
+    if c.in_transaction:
+        yield
+        return
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        c.execute("ROLLBACK")
+        raise
+    c.execute("COMMIT")
+
+
 def conn() -> sqlite3.Connection:
     c = getattr(_local, "conn", None)
     if c is None:
@@ -352,6 +437,16 @@ MIGRATIONS = [
     ("handouts", "book_ids", "TEXT DEFAULT '[]'"),
     ("handouts", "match_strategy", "TEXT DEFAULT 'best'"),
     ("handouts", "match_threshold", "REAL"),
+    ("jobs", "pause_reason", "TEXT DEFAULT ''"),
+    ("students", "student_no", "TEXT DEFAULT ''"),
+    ("students", "phone", "TEXT DEFAULT ''"),
+    ("books", "kind", "TEXT DEFAULT 'book'"),
+    ("pages", "name_read", "TEXT DEFAULT ''"),
+    ("pages", "no_read", "TEXT DEFAULT ''"),
+    ("pages", "name_bbox", "TEXT"),
+    ("pages", "match_status", "TEXT DEFAULT ''"),
+    ("pages", "match_reason", "TEXT DEFAULT ''"),
+    ("wrong_items", "page_id", "INTEGER"),
 ]
 
 
@@ -361,6 +456,12 @@ def init() -> None:
         cols = {r["name"] for r in conn().execute(f"PRAGMA table_info({table})").fetchall()}
         if col not in cols:
             conn().execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+    conn().execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_students_no ON students(class_id, student_no) WHERE student_no!=''")
+    conn().execute(
+        "UPDATE wrong_items SET page_id=(SELECT page_id FROM question_cuts c WHERE c.id=wrong_items.cut_id) "
+        "WHERE page_id IS NULL AND cut_id IS NOT NULL"
+    )
+    conn().execute("UPDATE wrong_items SET page_id=NULL WHERE page_id IS NOT NULL AND page_id NOT IN (SELECT id FROM pages)")
 
 
 def row(r: sqlite3.Row | None) -> dict | None:

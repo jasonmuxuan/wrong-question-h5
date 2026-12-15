@@ -8,6 +8,7 @@ import {
   Edit3,
   FileCode2,
   Layers,
+  Loader2,
   Plus,
   QrCode,
   RefreshCw,
@@ -21,10 +22,12 @@ import {
   X,
 } from 'lucide-react';
 import { apiDelete, apiGet, apiPatch, apiPost, isEngineConfigError, toast, uploadWithProgress } from '../api/client';
+import { AssignTab, useAssignments } from '../components/AssignTab';
 import { AutoTextarea } from '../components/AutoTextarea';
 import { MascotBot } from '../components/CartoonArt';
 import { EngineQuickSetupModal } from '../components/EngineQuickSetupModal';
 import { MathText } from '../components/MathText';
+import { PausedNotice, useQueue } from '../components/QueuePanel';
 import { QCardExportModal, type QCardExportTarget } from '../components/QCardExportModal';
 import type {
   ClassRoom,
@@ -32,11 +35,37 @@ import type {
   CollectLink,
   Cycle,
   EngineInfo,
+  JobInfo,
   QuestionCut,
   WrongItem,
 } from '../api/types';
 
-type TabKey = 'pool' | 'cut' | 'wrong';
+type TabKey = 'pool' | 'cut' | 'who' | 'wrong';
+type JobKind = 'cut' | 'parse' | 'names';
+const JOB_KINDS: Record<string, JobKind> = { cut_pages: 'cut', structure_wrong: 'parse', read_names: 'names' };
+
+// 还没提示过结果的任务号，存 sessionStorage：刷新或离开再回来也能补上完成/失败提示
+const WATCH_KEY = 'wqh-watched-jobs';
+const loadWatched = (): Set<number> => {
+  try {
+    return new Set<number>(JSON.parse(sessionStorage.getItem(WATCH_KEY) || '[]'));
+  } catch {
+    return new Set();
+  }
+};
+const saveWatched = (ids: Set<number>) => {
+  try {
+    sessionStorage.setItem(WATCH_KEY, JSON.stringify([...ids].slice(-50)));
+  } catch {
+    /* 存不了就只在本次页面内有效 */
+  }
+};
+
+const isJobActive = (j: JobInfo) => j.status === 'queued' || j.status === 'running';
+// 暂停的任务还没结束，不能再开同类任务
+const isJobOpen = (j: JobInfo) => isJobActive(j) || j.status === 'paused';
+
+const jobStep = (j: JobInfo | undefined) => (j?.total ? `${j.progress}/${j.total}` : '');
 
 export function CycleWorkspacePage() {
   const qc = useQueryClient();
@@ -92,29 +121,99 @@ export function CycleWorkspacePage() {
     enabled: Boolean(activeCycle?.id),
   });
 
+  // 切题与错因分析都是后台任务：进度从服务端读，刷新或切走页面也不会丢
+  const jobsQ = useQuery<JobInfo[]>({
+    queryKey: ['cycle-jobs', activeCycle?.id],
+    queryFn: () => apiGet(`/api/jobs?ref_type=cycle&ref_id=${activeCycle!.id}&limit=6`, true),
+    enabled: Boolean(activeCycle?.id),
+    refetchInterval: (q) => (q.state.data?.some(isJobActive) ? 1500 : false),
+  });
+  const cutJob = jobsQ.data?.find((j) => j.kind === 'cut_pages' && isJobOpen(j));
+  const parseJob = jobsQ.data?.find((j) => j.kind === 'structure_wrong' && isJobOpen(j));
+  const namesJob = jobsQ.data?.find((j) => j.kind === 'read_names' && isJobOpen(j));
+  const queueQ = useQueue();
+  const pausedJobs = (queueQ.data?.jobs || []).filter((j) => j.status === 'paused' && j.ref_id === activeCycle?.id && JOB_KINDS[j.kind]);
+  const assignQ = useAssignments(activeCycle?.id);
+  const [submitting, setSubmitting] = useState<JobKind | null>(null);
+  const submittingRef = useRef(false);
+  const cutBusy = Boolean(cutJob) || submitting === 'cut';
+  const parseBusy = Boolean(parseJob) || submitting === 'parse';
+  const [rawNote, setJobNote] = useState<{ cycleId: number; kind: JobKind; ok: boolean; text: string } | null>(null);
+  const jobNote = rawNote && rawNote.cycleId === activeCycle?.id ? rawNote : null;
+  const watchedJobs = useRef<Set<number>>(loadWatched());
+
   const linksQ = useQuery<CollectLink[]>({
     queryKey: ['collect-links', activeCycle?.id],
     queryFn: () => apiGet(`/api/collect-links?cycle_id=${activeCycle!.id}`),
     enabled: Boolean(activeCycle?.id) && qrOpen,
   });
 
+  const jobsSig = (jobsQ.data || []).map((j) => `${j.id}:${j.status}:${j.progress}`).join('|');
+  useEffect(() => {
+    let changed = false;
+    for (const j of jobsQ.data || []) {
+      if (!JOB_KINDS[j.kind]) continue;
+      if (isJobOpen(j)) {
+        watchedJobs.current.add(j.id);
+        changed = true;
+        continue;
+      }
+      if (!watchedJobs.current.delete(j.id)) continue;
+      changed = true;
+      const kind = JOB_KINDS[j.kind];
+      const isCut = kind === 'cut';
+      const res = (j.result || {}) as {
+        done_pages?: number;
+        total_cuts?: number;
+        kept_cuts?: number;
+        failed_pages?: number;
+        count?: number;
+        failed?: number;
+        error?: string;
+      };
+      let ok = j.status === 'done';
+      let text = '';
+      if (!ok) {
+        text = j.status === 'canceled' ? '任务已取消' : j.error || j.message || (isCut ? '切题失败' : '错题分析失败');
+      } else if (isCut) {
+        ok = !res.failed_pages;
+        text = `切题完成：${res.done_pages ?? 0} 页，新切出 ${res.total_cuts ?? 0} 题`;
+        if (res.kept_cuts) text += `，保留了已勾选和手动画的 ${res.kept_cuts} 个框`;
+        if (res.failed_pages) text += `；另有 ${res.failed_pages} 页失败：${res.error}`;
+      } else if (kind === 'names') {
+        ok = !res.failed;
+        text = j.message;
+        if (res.failed) text += `；另有 ${res.failed} 页没读成：${j.error || res.error || ''}`;
+      } else {
+        ok = !res.failed;
+        text = `已分析完 ${res.count ?? 0} 道错题`;
+        if (res.failed) text += `；另有 ${res.failed} 题失败，可再点一次重试。${res.error}`;
+      }
+      toast(text, ok ? 'ok' : 'err');
+      setJobNote({ cycleId: activeCycle!.id, kind, ok, text });
+      if (!ok && isEngineConfigError(text)) setSetupPrompt({ reason: text, purpose: isCut ? 'cut' : 'parse' });
+    }
+    if (changed) {
+      saveWatched(watchedJobs.current);
+      refreshAll();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobsSig]);
+
   const pages = pagesQ.data || [];
   const activePage = pages.find((p) => p.id === activePageId) || pages[0];
   const allCuts = pages.flatMap((p) => p.cuts.map((c) => ({ ...c, page_student: p.student_name, page_role: p.uploader_role })));
   const selectedWrongCuts = allCuts.filter((c) => c.is_selected_wrong);
+  const toParseCuts = selectedWrongCuts.filter((c) => c.structured_status !== 'done');
 
   const refreshAll = () => {
     qc.invalidateQueries({ queryKey: ['classes'] });
     qc.invalidateQueries({ queryKey: ['cycles'] });
     qc.invalidateQueries({ queryKey: ['cycle-pages', activeCycle?.id] });
     qc.invalidateQueries({ queryKey: ['wrong-items', activeCycle?.id] });
+    qc.invalidateQueries({ queryKey: ['assignments', activeCycle?.id] });
+    qc.invalidateQueries({ queryKey: ['queue'] });
     qc.invalidateQueries({ queryKey: ['telemetry-summary'] });
-  };
-
-  const resolveEngineDesc = (chosen: string) => {
-    if (!chosen) return '当前默认配置（详见顶部算力条）';
-    const found = enginesQ.data?.find((e) => e.name === chosen);
-    return found ? `${found.label}${found.model ? ` · 模型 ${found.model}` : ''}` : chosen;
   };
 
   const handleSeedDemo = async () => {
@@ -169,29 +268,40 @@ export function CycleWorkspacePage() {
     }
   };
 
-  const handleSummarizeCut = async (force = false) => {
-    if (!activeCycle) return;
-    setBusyMsg(`正在执行只切题汇总（算力：${resolveEngineDesc(cutEngine)}）…`);
-    setTimeout(() => qc.invalidateQueries({ queryKey: ['telemetry-summary'] }), 250);
+  const startJob = async (kind: JobKind, path: string, body: Record<string, unknown>, retry: () => void) => {
+    if (!activeCycle || submittingRef.current) return;
+    const cycleId = activeCycle.id;
+    submittingRef.current = true;
+    setSubmitting(kind);
+    setJobNote(null);
     try {
-      const res = await apiPost<{ done_pages: number; total_cuts: number; model?: string }>(
-        `/api/cycles/${activeCycle.id}/summarize`,
-        { engine: cutEngine || undefined, force },
-      );
-      toast(`汇总切题完成（${res.model || '默认'}）：处理 ${res.done_pages} 页，切出 ${res.total_cuts} 道题`);
-      setTab('cut');
-      refreshAll();
+      const res = await apiPost<{ job_id?: number; message?: string }>(`/api/cycles/${activeCycle.id}/${path}`, {
+        ...body,
+        async: true,
+      });
+      if (res.job_id) {
+        watchedJobs.current.add(res.job_id);
+        saveWatched(watchedJobs.current);
+        const queued = { id: res.job_id, kind: Object.keys(JOB_KINDS).find((k) => JOB_KINDS[k] === kind)!, status: 'queued', progress: 0, total: 0, message: '' } as JobInfo;
+        // 先放进列表，这样即使下面这次刷新失败，轮询也会继续
+        qc.setQueryData<JobInfo[]>(['cycle-jobs', cycleId], (old) => [queued, ...(old || []).filter((j) => j.id !== queued.id)]);
+      } else if (res.message) toast(res.message);
+      await jobsQ.refetch();
+      qc.invalidateQueries({ queryKey: ['telemetry-summary'] });
     } catch (err) {
-      if (isEngineConfigError(err)) {
-        setSetupPrompt({
-          reason: err instanceof Error ? err.message : '切题引擎未配置',
-          purpose: 'cut',
-          retry: () => handleSummarizeCut(force),
-        });
-      }
+      const reason = err instanceof Error ? err.message : '启动失败';
+      if (isEngineConfigError(err)) setSetupPrompt({ reason, purpose: kind === 'cut' ? 'cut' : 'parse', retry });
+      else setJobNote({ cycleId, kind, ok: false, text: reason });
+      jobsQ.refetch();
     } finally {
-      setBusyMsg('');
+      submittingRef.current = false;
+      setSubmitting(null);
     }
+  };
+
+  const handleSummarizeCut = (force = false): Promise<void> => {
+    setTab('cut');
+    return startJob('cut', 'summarize', { engine: cutEngine || undefined, force }, () => handleSummarizeCut(force));
   };
 
   const toggleCutWrong = async (c: QuestionCut) => {
@@ -200,29 +310,11 @@ export function CycleWorkspacePage() {
     qc.invalidateQueries({ queryKey: ['cycles'] });
   };
 
-  const handleStructureSelected = async () => {
-    if (!activeCycle) return;
-    setBusyMsg(`正在结构化与错因诊断（算力：${resolveEngineDesc(parseEngine)}）…`);
-    setTimeout(() => qc.invalidateQueries({ queryKey: ['telemetry-summary'] }), 250);
-    try {
-      const res = await apiPost<{ count: number }>(`/api/cycles/${activeCycle.id}/structure-wrong`, {
-        engine: parseEngine || undefined,
-      });
-      toast(`已完成 ${res.count} 道错题的结构化与错因诊断`);
-      setTab('wrong');
-      refreshAll();
-    } catch (err) {
-      if (isEngineConfigError(err)) {
-        setSetupPrompt({
-          reason: err instanceof Error ? err.message : '错题结构化引擎未配置',
-          purpose: 'parse',
-          retry: () => handleStructureSelected(),
-        });
-      }
-    } finally {
-      setBusyMsg('');
-    }
-  };
+  const handleStructureSelected = (): Promise<void> =>
+    startJob('parse', 'structure-wrong', { engine: parseEngine || undefined }, () => handleStructureSelected());
+
+  const handleReadNames = (force: boolean, engine: string): Promise<void> =>
+    startJob('names', 'read-names', { force, engine: engine || undefined }, () => handleReadNames(force, ''));
 
   const handleComposeHandout = async () => {
     if (!activeCycle) return;
@@ -346,11 +438,22 @@ export function CycleWorkspacePage() {
               ))}
             </select>
 
-            <button onClick={() => handleSummarizeCut(false)} className="btn btn-primary text-xs">
-              <Scissors className="w-3.5 h-3.5" /> 立即汇总切题
+            <button disabled={cutBusy} onClick={() => handleSummarizeCut(false)} className="btn btn-primary text-xs">
+              {cutBusy && cutJob?.status !== 'paused' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Scissors className="w-3.5 h-3.5" />}
+              {cutBusy ? cutJob ? (cutJob.status === 'paused' ? '切题已暂停' : `正在切题，已完成 ${jobStep(cutJob)} 页`) : '正在提交…' : '立即汇总切题'}
             </button>
           </div>
         )}
+
+        {cutBusy && cutJob?.status !== 'paused' && (
+          <div role="status" className="rounded-xl bg-blue-50 border border-blue-200 px-3 py-2 text-xs font-semibold text-brand">
+            几页同时切，每页一到两分钟，顺便读姓名。可以先做别的，已勾选和手动画的框会保留。
+          </div>
+        )}
+        {!cutBusy && jobNote?.kind === 'cut' && <JobNote note={jobNote} onClose={() => setJobNote(null)} />}
+
+        <PausedNotice jobs={pausedJobs} unit={pausedJobs.every((j) => j.kind === 'structure_wrong') ? '题' : '页'} />
+        {jobNote?.kind === 'names' && <JobNote note={jobNote} onClose={() => setJobNote(null)} />}
 
         {busyMsg && (
           <div className="rounded-xl bg-blue-50 border border-blue-200 px-3 py-2 text-xs font-semibold text-brand">
@@ -439,7 +542,8 @@ export function CycleWorkspacePage() {
             {[
               { id: 'pool', label: `① 三端采集池 (${pages.length}页)` },
               { id: 'cut', label: `② 只切题 · 选错题 (${selectedWrongCuts.length}/${allCuts.length})` },
-              { id: 'wrong', label: `③ 结构化 & 错因 (${wrongQ.data?.length || 0}题)` },
+              { id: 'who', label: `③ 认学生${assignQ.data?.pending ? ` (${assignQ.data.pending}页待确认)` : ''}` },
+              { id: 'wrong', label: `④ 结构化 & 错因 (${wrongQ.data?.length || 0}题)` },
             ].map((t) => (
               <button
                 key={t.id}
@@ -460,8 +564,8 @@ export function CycleWorkspacePage() {
                   <button onClick={() => uploadRef.current?.click()} className="btn btn-soft text-xs">
                     <Upload className="w-3.5 h-3.5" /> 老师本地补传图片/PDF
                   </button>
-                  <button onClick={() => handleSummarizeCut(true)} className="btn btn-outline text-xs">
-                    <Scissors className="w-3.5 h-3.5" /> 全部重切一次
+                  <button disabled={cutBusy} onClick={() => handleSummarizeCut(true)} className="btn btn-outline text-xs">
+                    <Scissors className="w-3.5 h-3.5" /> {cutBusy ? '正在切题…' : '全部重切一次'}
                   </button>
                   <input
                     ref={uploadRef}
@@ -484,13 +588,18 @@ export function CycleWorkspacePage() {
                     </div>
                     <div className="flex items-center justify-between text-xs">
                       <div>
-                        <span className="font-bold">{p.student_name}</span>
+                        <span className="font-bold">{p.student_name || '未归属'}</span>
                         <span className="ml-1.5 px-1.5 py-0.5 rounded bg-blue-50 text-brand text-[10px] font-semibold">
                           {p.uploader_role === 'parent' ? '家长传' : p.uploader_role === 'teacher' ? '老师传' : '学生传'}
                         </span>
                       </div>
-                      <span className={`text-[11px] font-semibold ${p.cut_status === 'done' ? 'text-emerald-600' : 'text-amber-600'}`}>
-                        {p.cut_status === 'done' ? `已切 ${p.cuts.length} 题` : '待切题'}
+                      <span
+                        title={p.cut_error || undefined}
+                        className={`text-[11px] font-semibold ${
+                          p.cut_status === 'done' ? 'text-emerald-600' : p.cut_status === 'failed' ? 'text-rose-600' : 'text-amber-600'
+                        }`}
+                      >
+                        {p.cut_status === 'done' ? `已切 ${p.cuts.length} 题` : p.cut_status === 'failed' ? '切题失败' : '待切题'}
                       </span>
                     </div>
                     {p.note && <div className="text-[11px] text-ink-muted truncate">{p.note}</div>}
@@ -546,7 +655,7 @@ export function CycleWorkspacePage() {
                             : 'bg-white text-ink-secondary border-border-light'
                         }`}
                       >
-                        第{idx + 1}页 · {p.student_name}
+                        第{idx + 1}页 · {p.student_name || '未归属'}
                       </button>
                     ))}
                   </div>
@@ -662,7 +771,15 @@ export function CycleWorkspacePage() {
                     </div>
                   </div>
 
-                  {activePage && activePage.cuts.length === 0 && (
+                  {activePage?.cut_status === 'failed' && !cutBusy && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 space-y-1">
+                      <div className="font-bold">这一页自动切题失败</div>
+                      <div className="break-all">{activePage.cut_error || '没有返回原因'}</div>
+                      <div>可以换一个切题引擎再点「立即汇总切题」，或在左侧原图上拖拽画框。</div>
+                    </div>
+                  )}
+
+                  {activePage && activePage.cuts.length === 0 && activePage.cut_status !== 'failed' && !cutBusy && (
                     <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 space-y-2">
                       <div>该页尚未切题。点击顶部「立即汇总切题」自动切题，或在左侧原图直接拖拽画框。</div>
                     </div>
@@ -741,19 +858,60 @@ export function CycleWorkspacePage() {
                     </select>
 
                     <button
-                      disabled={selectedWrongCuts.length === 0}
-                      onClick={handleStructureSelected}
+                      disabled={selectedWrongCuts.length === 0 || parseBusy}
+                      onClick={() =>
+                        toParseCuts.length === 0 ? setTab('wrong') : handleStructureSelected()
+                      }
                       className="btn w-full py-2.5 rounded-2xl bg-gradient-to-r from-cyan-500 via-blue-500 to-violet-600 text-white text-sm font-extrabold shadow-[0_3px_0_0_#1e3a8a,0_6px_18px_rgba(34,211,238,0.35)] hover:brightness-110"
                     >
-                      <Wand2 className="w-4 h-4" /> 把已选 {selectedWrongCuts.length} 题送去结构化 + 分析错因 →
+                      {parseBusy && parseJob?.status !== 'paused' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
+                      {parseBusy
+                        ? parseJob
+                          ? parseJob.status === 'paused'
+                            ? '分析已暂停，在页面上方继续'
+                            : `正在分析，已完成 ${jobStep(parseJob)} 题`
+                          : '正在提交…'
+                        : selectedWrongCuts.length > 0 && toParseCuts.length === 0
+                          ? `已选 ${selectedWrongCuts.length} 题都分析完了，去看结果 →`
+                          : `把已选 ${toParseCuts.length} 题送去结构化 + 分析错因 →`}
                     </button>
+                    {parseBusy && parseJob?.status !== 'paused' && (
+                      <div role="status" className="space-y-1.5">
+                        <div className="h-1.5 rounded-full bg-white/15 overflow-hidden">
+                          <div
+                            className="h-full bg-cyan-300 transition-all duration-500"
+                            style={{ width: `${parseJob?.total ? Math.max(4, (parseJob.progress / parseJob.total) * 100) : 4}%` }}
+                          />
+                        </div>
+                        <div className="text-[11px] text-slate-200">几题同时分析，每题约 1 分钟，可以离开或刷新本页。</div>
+                      </div>
+                    )}
+                    {!parseBusy && jobNote?.kind === 'parse' && (
+                      <JobNote
+                        note={jobNote}
+                        onClose={() => setJobNote(null)}
+                        onView={jobNote.ok ? () => setTab('wrong') : undefined}
+                      />
+                    )}
                   </div>
                 </div>
               </div>
             </div>
           )}
 
-          {/* TAB 3: 结构化 & 错因分析 */}
+          {tab === 'who' && (
+            <AssignTab
+              key={activeCycle.id}
+              cycleId={activeCycle.id}
+              cycleTitle={activeCycle.title}
+              reading={Boolean(namesJob) || submitting === 'names'}
+              engine=""
+              onRead={handleReadNames}
+              onChanged={refreshAll}
+            />
+          )}
+
+          {/* TAB 4: 结构化 & 错因分析 */}
           {tab === 'wrong' && (
             <div className="space-y-3">
               <div className="card p-3.5 flex flex-wrap items-center justify-between gap-2">
@@ -836,6 +994,20 @@ export function CycleWorkspacePage() {
   );
 }
 
+/** 知识点名本身常带顿号、逗号（如“分子、原子的区别与联系”），先原样认出已有名称，剩下的再按逗号拆。 */
+function parseKps(text: string, known: string[]): string[] {
+  const found: Array<[number, string]> = [];
+  let rest = text;
+  for (const k of [...known].sort((a, b) => b.length - a.length)) {
+    const at = k ? rest.indexOf(k) : -1;
+    if (at < 0) continue;
+    found.push([at, k]);
+    rest = rest.slice(0, at) + '，'.repeat(k.length) + rest.slice(at + k.length);
+  }
+  for (const m of rest.matchAll(/[^，,；;]+/g)) if (m[0].trim()) found.push([m.index, m[0].trim()]);
+  return [...new Set(found.sort((a, b) => a[0] - b[0]).map((x) => x[1]))];
+}
+
 function WrongItemCard({
   item,
   fixedTags,
@@ -913,10 +1085,7 @@ function WrongItemCard({
         .map((s) => s.trim())
         .filter(Boolean),
       correct_answer: correctAns,
-      knowledge_points: kps
-        .split(/[，,、]/)
-        .map((s) => s.trim())
-        .filter(Boolean),
+      knowledge_points: parseKps(kps, item.knowledge_points),
       error_tags: tags,
       error_analysis: analysis,
       teach_tip: tip,
@@ -934,7 +1103,7 @@ function WrongItemCard({
     <div className="card p-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
       <div className="lg:col-span-4 space-y-2">
         <div className="flex items-center justify-between text-xs">
-          <span className="font-bold text-ink-primary">{item.student_name} · {item.qtype}</span>
+          <span className="font-bold text-ink-primary">{item.student_name || '未归属'} · {item.qtype}</span>
           <span
             className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
               item.status === 'confirmed' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'
@@ -1168,6 +1337,35 @@ function WrongItemCard({
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+function JobNote({
+  note,
+  onClose,
+  onView,
+}: {
+  note: { ok: boolean; text: string };
+  onClose: () => void;
+  onView?: () => void;
+}) {
+  return (
+    <div
+      role={note.ok ? 'status' : 'alert'}
+      className={`flex items-start gap-2 rounded-xl border px-3 py-2 text-xs font-semibold ${
+        note.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-rose-50 border-rose-200 text-rose-800'
+      }`}
+    >
+      <span className="flex-1 break-all">{note.text}</span>
+      {onView && (
+        <button type="button" onClick={onView} className="underline whitespace-nowrap">
+          去看结果
+        </button>
+      )}
+      <button type="button" onClick={onClose} aria-label="关闭提示">
+        <X className="w-3.5 h-3.5" />
+      </button>
     </div>
   );
 }

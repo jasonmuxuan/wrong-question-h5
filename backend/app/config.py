@@ -38,6 +38,7 @@ DEFAULT_SETTINGS: dict = {
     "default_parse_engine": "mock",
     "match_threshold": 0.30,
     "concurrency": 2,
+    "queue_concurrency": 8,
     "render_dpi": 160,
     "custom_error_tags": [],
     "weekly_schedule": {

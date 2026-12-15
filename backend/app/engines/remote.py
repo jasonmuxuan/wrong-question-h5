@@ -19,7 +19,7 @@ from pathlib import Path
 import httpx
 from PIL import Image
 
-from .base import ERROR_TAGS, QTYPES, EngineError, QuestionPipelineAdapter, VLMBaseEngine, _bbox, _strs, _tags
+from .base import ERROR_TAGS, QTYPES, EngineError, QuestionPipelineAdapter, QuotaExceeded, VLMBaseEngine, _bbox, _strs, _tags
 
 _Q_START_RE = re.compile(r"^\s*(?:第\s*\d+\s*题(?!\s*[图表])|例\s*\d+|变式\s*\d+|\d{1,2}\s*(?:[\.、．](?!\d)|[\)）]))")
 
@@ -110,7 +110,7 @@ def _blocks_to_cuts(blocks: list[dict], img_w: int, img_h: int, subject: str) ->
                 "preview_text": (joined[:50] if joined else f"[{subject}] 第 {idx} 题区域"),
             }
         )
-    return cuts or [{"seq_no": 1, "bbox": [30.0, 30.0, 970.0, 970.0], "preview_text": f"[{subject}] 整图区域"}]
+    return cuts  # 什么都没识别到就返回空，由调用方报失败，不拿整页冒充一道题
 
 
 def _blocks_to_questions(blocks: list[dict], md_text: str, img_w: int, img_h: int, subject: str) -> list[dict]:
@@ -297,13 +297,11 @@ class _MinerUHelperMixin(QuestionPipelineAdapter):
         # 若同时配置了视觉 API/CLI，则用 MinerU 精准题干+公式 + VLM 深度诊断错因；未登录或离线时平滑退回纯本地结果
         vlm = self._fallback_vlm()
         if vlm is not None:
-            try:
-                res = vlm.structure_and_diagnose(cut_image, subject, note=f"{note}\nMinerU 提取文本参考：{extracted[:800]}")
-                if extracted and len(extracted) > len(res.get("stem_text") or ""):
-                    res["stem_text"] = extracted
-                return res
-            except EngineError:
-                pass
+            # 视觉模型出错就如实报失败，不用固定套话冒充错因分析
+            res = vlm.structure_and_diagnose(cut_image, subject, note=f"{note}\nMinerU 提取文本参考：{extracted[:800]}")
+            if extracted and len(extracted) > len(res.get("stem_text") or ""):
+                res["stem_text"] = extracted
+            return res
 
         return {
             "stem_text": extracted or "（MinerU 已切出区域，请核对题干）",
@@ -313,7 +311,7 @@ class _MinerUHelperMixin(QuestionPipelineAdapter):
             "knowledge_points": [f"{subject}错题"],
             "figure_bbox": None,
             "handwritten_summary": f"已通过 MinerU 提取文本；备注：{note}" if note else "已通过 MinerU 提取公式与文本，建议配合视觉模型或人工标注错因",
-            "error_tags": ["思路卡壳"],
+            "error_tags": [],
             "error_analysis": "MinerU 主导版面与公式识别；可配置 Gemini/OpenAI 视觉 API 自动诊断手写错因，或由老师直接点选修改。",
             "teach_tip": "课堂先回顾本题关键已知条件与公式约束。",
         }
@@ -532,11 +530,12 @@ class MinerULocalEngine(_MinerUHelperMixin):
         return importlib.util.find_spec("mineru") is not None
 
     def _http_server_alive(self, base: str) -> bool:
+        """该地址上跑的确实是 MinerU（有 /file_parse 接口）；同端口的其他服务不算。"""
         if not base or not base.startswith(("http://", "https://")):
             return False
         try:
             r = httpx.get(f"{base}/openapi.json", timeout=1.2)
-            return r.status_code < 400
+            return r.status_code < 400 and "/file_parse" in (r.json().get("paths") or {})
         except Exception:
             return False
 
@@ -589,6 +588,8 @@ class MinerULocalEngine(_MinerUHelperMixin):
             raise EngineError(f"无法连接本地 MinerU 服务 ({base})：{e}") from e
         if r.status_code >= 400:
             raise EngineError(f"本地 MinerU 返回 {r.status_code}")
+        if not self._http_server_alive(base):
+            raise EngineError(f"{base} 上运行的不是 MinerU 服务（没有 /file_parse 接口），请检查端口")
         return f"本地 MinerU 服务连通正常（{base}）"
 
     def _parse_inprocess(self, image: Path) -> tuple[list[dict], str]:
@@ -934,7 +935,7 @@ class CodexCLIEngine(VLMBaseEngine):
             if last.exists() and last.read_text("utf-8").strip():
                 return last.read_text("utf-8")
             if "usage limit" in combined.lower():
-                raise EngineError("Codex 额度已用尽，请稍后重试或切换其他引擎")
+                raise QuotaExceeded("Codex 额度已用尽，请稍后重试或切换其他引擎")
             if re.search(r"login|auth|unauthorized", combined, re.I):
                 raise EngineError("Codex 尚未登录：请先在终端运行 `codex login`")
             if cp.returncode != 0:

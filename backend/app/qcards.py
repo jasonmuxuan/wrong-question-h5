@@ -1169,9 +1169,13 @@ def enrich_qcards(
                             patch["correct_answer"] = ans_val
                         if expl_val:
                             patch["solution_analysis"] = expl_val
-                        if matched_kps:
+                        from . import kpgraph  # kpgraph 依赖本模块的课程表，延迟导入避免循环
+
+                        if matched_kps and not kpgraph.edited_by_teacher(row["id"]):
                             patch["knowledge_points"] = matched_kps
                         db.update("wrong_items", row["id"], patch)
+                        if "knowledge_points" in patch:
+                            kpgraph.sync_item(row["id"])
                     elif kind == "book":
                         patch = {}
                         if ans_val:

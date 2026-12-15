@@ -4,14 +4,16 @@ from __future__ import annotations
 import secrets
 import shutil
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
 
-from . import db, jobs, pdfutil, telemetry
+from . import db, jobs, pdfutil, students, telemetry, workqueue
 from .config import FILES_DIR, load_settings
 from .engines import get_engine
+from .engines.base import EngineError
 
 router = APIRouter(prefix="/api")
 
@@ -85,7 +87,7 @@ def page_out(p: dict) -> dict:
     return {
         **p,
         "url": pdfutil.file_url(p.get("rel_path")),
-        "student_name": st["name"] if st else (u.get("uploader_name") or "未指定学生"),
+        "student_name": st["name"] if st else (u["uploader_name"] if u.get("uploader_name") not in (*students.ROLES, None) else "未指定学生"),
         "note": u.get("note") or "",
         "original_name": u.get("original_name") or "",
         "cuts": cuts,
@@ -139,47 +141,6 @@ def delete_class(cid: int):
     _cls(cid)
     db.execute("DELETE FROM students WHERE class_id=?", cid)
     db.execute("DELETE FROM classes WHERE id=?", cid)
-    return {"ok": True}
-
-
-@router.get("/students")
-def list_students(class_id: int | None = None):
-    if class_id:
-        return db.q("SELECT * FROM students WHERE class_id=? ORDER BY id", class_id)
-    return db.q("SELECT s.*, c.name class_name FROM students s LEFT JOIN classes c ON c.id=s.class_id ORDER BY s.id DESC")
-
-
-@router.post("/students")
-def create_student(body: dict = Body(...)):
-    name = str(body.get("name") or "").strip()
-    class_id = body.get("class_id")
-    if not name or not class_id:
-        raise HTTPException(400, "需要学生姓名和所属班级")
-    _cls(int(class_id))
-    sid = db.insert("students", {"name": name, "class_id": int(class_id), "note": str(body.get("note") or ""), "created_at": db.now()})
-    return db.q1("SELECT * FROM students WHERE id=?", sid)
-
-
-@router.post("/students/bulk")
-def bulk_students(body: dict = Body(...)):
-    class_id = int(body.get("class_id") or 0)
-    _cls(class_id)
-    names = body.get("names") or [x.strip() for x in str(body.get("text") or "").splitlines() if x.strip()]
-    existing = {r["name"] for r in db.q("SELECT name FROM students WHERE class_id=?", class_id)}
-    created = []
-    for n in names:
-        n = str(n).strip()
-        if not n or n in existing:
-            continue
-        existing.add(n)
-        sid = db.insert("students", {"name": n, "class_id": class_id, "note": "", "created_at": db.now()})
-        created.append(db.q1("SELECT * FROM students WHERE id=?", sid))
-    return created
-
-
-@router.delete("/students/{sid}")
-def delete_student(sid: int):
-    db.execute("DELETE FROM students WHERE id=?", sid)
     return {"ok": True}
 
 
@@ -241,6 +202,9 @@ def update_cycle(cyc_id: int, body: dict = Body(...)):
 @router.delete("/cycles/{cyc_id}")
 def delete_cycle(cyc_id: int):
     _cycle(cyc_id)
+    for kind in ("cut_pages", "structure_wrong", "read_names"):
+        if j := workqueue.open_job(kind, cyc_id):
+            workqueue.cancel(j["id"])
     for t in ("wrong_items", "question_cuts", "pages", "uploads", "collect_links"):
         db.execute(f"DELETE FROM {t} WHERE cycle_id=?", cyc_id)
     db.execute("DELETE FROM cycles WHERE id=?", cyc_id)
@@ -296,10 +260,10 @@ def _ingest_files(
     if uploader_role not in ("parent", "student", "teacher"):
         uploader_role = "student"
     if not student_id and student_name.strip():
-        st = db.q1("SELECT id FROM students WHERE class_id=? AND name=?", cyc["class_id"], student_name.strip())
-        if st:
-            student_id = st["id"]
-        else:
+        same = db.q("SELECT id FROM students WHERE class_id=? AND name=?", cyc["class_id"], student_name.strip())
+        if len(same) == 1:
+            student_id = same[0]["id"]
+        elif not same:
             student_id = db.insert(
                 "students",
                 {"name": student_name.strip(), "class_id": cyc["class_id"], "note": "H5上传自动建档", "created_at": db.now()},
@@ -360,6 +324,8 @@ def _ingest_files(
                     "upload_id": uid,
                     "cycle_id": cyc["id"],
                     "student_id": student_id,
+                    "match_status": "manual" if student_id else "",
+                    "match_reason": "上传时已选" if student_id else "",
                     "uploader_role": uploader_role,
                     "source_page": pno,
                     "rel_path": pdfutil.rel(pimg),
@@ -394,6 +360,13 @@ def _ingest_files(
     return {"pages": created_pages, "skipped": skipped}
 
 
+def h5_roster(class_id: int) -> list[dict]:
+    """扫码页只给姓名；同名的加学号后三位区分，不给电话。"""
+    rows = db.q("SELECT id, name, student_no FROM students WHERE class_id=? ORDER BY id", class_id)
+    names = [r["name"] for r in rows]
+    return [{"id": r["id"], "name": r["name"] + (f"（{r['student_no'][-3:]}）" if names.count(r["name"]) > 1 and r["student_no"] else "")} for r in rows]
+
+
 @router.get("/h5/{token}")
 def h5_info(token: str):
     link = db.q1("SELECT * FROM collect_links WHERE token=? AND active=1", token)
@@ -403,7 +376,7 @@ def h5_info(token: str):
         raise HTTPException(410, "采集链接已过期")
     cyc = _cycle(link["cycle_id"])
     cls = _cls(link["class_id"])
-    students = db.q("SELECT id, name FROM students WHERE class_id=? ORDER BY id", cls["id"])
+    roster = h5_roster(cls["id"])
     recent = db.q(
         "SELECT u.id, u.uploader_role, u.uploader_name, u.note, u.original_name, u.created_at, s.name student_name "
         "FROM uploads u LEFT JOIN students s ON s.id=u.student_id WHERE u.cycle_id=? ORDER BY u.id DESC LIMIT 12",
@@ -414,7 +387,7 @@ def h5_info(token: str):
         "role_lock": link["role"],
         "class": cls,
         "cycle": cycle_out(cyc),
-        "students": students,
+        "students": roster,
         "recent_uploads": recent,
     }
 
@@ -463,18 +436,33 @@ def patch_page(pid: int, body: dict = Body(...)):
     p = _page(pid)
     if "rotation" in body and int(body["rotation"]) in (90, 180, 270):
         deg = int(body["rotation"])
-        w, h = pdfutil.rotate_image(pdfutil.abs_path(p["rel_path"]), deg)
+        try:
+            with _cutting(p["cycle_id"]):
+                w, h = pdfutil.rotate_image(pdfutil.abs_path(p["rel_path"]), deg)
+
+                def turn(box):  # 已有框跟着图片顺时针转
+                    for _ in range(deg // 90):
+                        box = [1000 - box[3], box[0], 1000 - box[1], box[2]]
+                    return box
+
+                for c in db.q("SELECT id, bbox FROM question_cuts WHERE page_id=?", pid):
+                    db.update("question_cuts", c["id"], {"bbox": turn(c["bbox"])})
+                if p.get("name_bbox"):
+                    db.update("pages", pid, {"name_bbox": turn(p["name_bbox"])})
+        except jobs.Busy as e:
+            raise HTTPException(409, "本周期正在切题，完成后再旋转") from e
         db.update("pages", pid, {"rotation": (p["rotation"] + deg) % 360, "width": w, "height": h})
     if "student_id" in body:
         sid = int(body["student_id"]) if body["student_id"] else None
-        db.update("pages", pid, {"student_id": sid})
-        db.execute("UPDATE question_cuts SET student_id=? WHERE page_id=?", sid, pid)
+        students.assign([pid], sid, "manual" if sid else "need", "老师选择" if sid else students.UNASSIGNED)
     return page_out(_page(pid))
 
 
 @router.delete("/pages/{pid}")
 def delete_page(pid: int):
-    _page(pid)
+    p = _page(pid)
+    workqueue.drop_group(f"upload:{p['upload_id']}", pid)
+    db.execute("UPDATE wrong_items SET cut_id=NULL WHERE cut_id IN (SELECT id FROM question_cuts WHERE page_id=?)", pid)
     db.execute("DELETE FROM question_cuts WHERE page_id=?", pid)
     db.execute("DELETE FROM pages WHERE id=?", pid)
     return {"ok": True}
@@ -482,53 +470,184 @@ def delete_page(pid: int):
 
 # ───────────── 只切题 & 手动选错 ─────────────
 
-def run_cut_for_pages(cyc: dict, page_rows: list[dict], engine_name: str | None = None, jid: int | None = None) -> dict:
+CUT_BUSY = "本周期正在切题，请等这次完成"
+
+# 重切时保留：已勾选为错题、已结构化、老师手动画或调整过的框（裁剪图文件名以 4 位随机码结尾）
+_KEEP_CUT_SQL = (
+    "(is_selected_wrong=1 OR structured_status='done' "
+    "OR crop_rel_path GLOB '*_c[0-9]*_[0-9a-f][0-9a-f][0-9a-f][0-9a-f].png' "
+    "OR EXISTS (SELECT 1 FROM wrong_items w WHERE w.cut_id=question_cuts.id))"
+)
+
+
+def _iou(a: list, b: list) -> float:
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    if w <= 0 or h <= 0:
+        return 0.0
+    inter = w * h
+    return inter / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter)
+
+
+def _cut_engine(engine_name: str | None):
     eng = get_engine(engine_name, purpose="cut")
     ok, err = eng.configured()
     if not ok:
         raise HTTPException(400, f"切题引擎 {eng.label} 未配置：{err}")
+    return eng
 
+
+def _cut_key(cyc_id: int) -> str:
+    return f"cut:{cyc_id}"
+
+
+@contextmanager
+def _cutting(cyc_id: int):
+    """同步切题、旋转页面期间占用本周期；并行队列里正在切也算占用。"""
+    with jobs.exclusive(_cut_key(cyc_id), CUT_BUSY):
+        if workqueue.open_job("cut_pages", cyc_id):
+            raise jobs.Busy(CUT_BUSY)
+        yield
+
+
+def _cut_one_page(cyc: dict, p: dict, eng, run) -> dict:
+    """切一页：先裁好全部新图再动旧框，失败时旧框原样保留。顺带记下读到的姓名。"""
+    src = pdfutil.abs_path(p["rel_path"])
+    cuts = eng.detect_question_cuts(src, cyc.get("subject") or "数学")
+    run.record_usage(eng.last_usage, images=1)
+    if not db.q1("SELECT id FROM pages WHERE id=?", p["id"]):
+        raise EngineError("这一页已被删除")
+    if eng.last_student is not None:
+        students.record_read(p["id"], eng.last_student)
+    if not cuts:
+        raise EngineError("没有识别到题目，可换一个切题引擎，或在原图上手动画框")
     cut_dir = FILES_DIR / "cuts" / str(cyc["id"])
-    done_pages = 0
-    total_cuts = 0
+    tag = secrets.token_hex(3)
+    crops = []
+    for c in cuts:
+        crop_path = cut_dir / f"p{p['id']}_c{int(c['seq_no'])}_auto{tag}.png"
+        pdfutil.crop_bbox(src, c["bbox"], crop_path)
+        crops.append(crop_path)
+    added = 0
+    with db.tx():
+        cur = db.q1("SELECT student_id FROM pages WHERE id=?", p["id"])
+        db.execute(f"DELETE FROM question_cuts WHERE page_id=? AND NOT {_KEEP_CUT_SQL}", p["id"])
+        kept = db.q("SELECT seq_no, bbox FROM question_cuts WHERE page_id=?", p["id"])
+        base_no = max((k["seq_no"] for k in kept), default=0)
+        for c, crop_path in zip(cuts, crops):
+            if any(_iou(c["bbox"], k["bbox"]) > 0.5 for k in kept):
+                crop_path.unlink(missing_ok=True)
+                continue
+            added += 1
+            db.insert(
+                "question_cuts",
+                {
+                    "page_id": p["id"],
+                    "cycle_id": cyc["id"],
+                    "student_id": (cur or {}).get("student_id"),
+                    "seq_no": base_no + added if kept else int(c["seq_no"]),
+                    "bbox": c["bbox"],
+                    "crop_rel_path": pdfutil.rel(crop_path),
+                    "preview_text": c.get("preview_text") or "",
+                    "is_selected_wrong": 0,
+                    "structured_status": "pending",
+                    "created_at": db.now(),
+                },
+            )
+        db.update("pages", p["id"], {"cut_status": "done", "cut_engine": eng.name, "cut_error": ""})
+    return {"count": added, "kept": len(kept)}
+
+
+def _cut_failed(page_id: int, msg: str, engine: str) -> None:
+    db.update("pages", page_id, {"cut_status": "failed", "cut_engine": engine, "cut_error": msg})
+
+
+def _summarized(cyc_id: int) -> None:
+    db.update("cycles", cyc_id, {"status": "summarized", "last_summarized_at": db.now()})
+
+
+def _cut_result(done: list[dict], errors: list[str], eng) -> dict:
+    return {
+        "done_pages": len(done),
+        "total_cuts": sum(int(r.get("count") or 0) for r in done),
+        "kept_cuts": sum(int(r.get("kept") or 0) for r in done),
+        "failed_pages": len(errors),
+        "error": errors[0] if errors else "",
+        "engine": eng.name,
+        "model": eng.model_display(),
+    }
+
+
+def run_cut_for_pages(cyc: dict, page_rows: list[dict], engine_name: str | None = None) -> dict:
+    """同步逐页切题，供脚本和测试调用；页面和定时任务走并行队列。"""
+    eng = _cut_engine(engine_name)
+    done: list[dict] = []
+    errors: list[str] = []
     with telemetry.track_run("汇总只切题", eng.name, eng.label, eng.model_display(), total_items=len(page_rows)) as run:
         for idx, p in enumerate(page_rows, 1):
             run.advance(idx, eng.model_display())
-            if jid is not None:
-                jobs.update(jid, progress=idx - 1, total=len(page_rows), message=f"正在切题第 {idx}/{len(page_rows)} 页")
-            src = pdfutil.abs_path(p["rel_path"])
             try:
-                cuts = eng.detect_question_cuts(src, cyc.get("subject") or "数学")
-                run.record_usage(eng.last_usage, images=1)
-                db.execute("DELETE FROM question_cuts WHERE page_id=?", p["id"])
-                for c in cuts:
-                    cno = int(c["seq_no"])
-                    crop_path = cut_dir / f"p{p['id']}_c{cno}.png"
-                    pdfutil.crop_bbox(src, c["bbox"], crop_path)
-                    db.insert(
-                        "question_cuts",
-                        {
-                            "page_id": p["id"],
-                            "cycle_id": cyc["id"],
-                            "student_id": p.get("student_id"),
-                            "seq_no": cno,
-                            "bbox": c["bbox"],
-                            "crop_rel_path": pdfutil.rel(crop_path),
-                            "preview_text": c.get("preview_text") or "",
-                            "is_selected_wrong": 0,
-                            "structured_status": "pending",
-                            "created_at": db.now(),
-                        },
-                    )
-                    total_cuts += 1
-                db.update("pages", p["id"], {"cut_status": "done", "cut_engine": eng.name, "cut_error": ""})
-                done_pages += 1
+                done.append(_cut_one_page(cyc, p, eng, run))
             except Exception as e:  # noqa: BLE001
-                db.update("pages", p["id"], {"cut_status": "failed", "cut_engine": eng.name, "cut_error": str(e)[:300]})
-    db.update("cycles", cyc["id"], {"status": "summarized", "last_summarized_at": db.now()})
-    if jid is not None:
-        jobs.update(jid, progress=len(page_rows), total=len(page_rows), message="切题汇总完成")
-    return {"done_pages": done_pages, "total_cuts": total_cuts, "engine": eng.name, "model": eng.model_display()}
+                errors.append(str(e)[:300] or type(e).__name__)
+                _cut_failed(p["id"], errors[-1], eng.name)
+        if errors and not done:
+            raise EngineError(f"切题失败（{eng.label}）：{errors[0]}")
+        run.error = f"{len(errors)} 页失败：{errors[0]}" if errors else ""
+    _summarized(cyc["id"])
+    return _cut_result(done, errors, eng)
+
+
+def _cut_unit(unit: dict, job: dict, eng, run) -> dict:
+    p, cyc = db.q1("SELECT * FROM pages WHERE id=?", unit["ref_id"]), db.q1("SELECT * FROM cycles WHERE id=?", job["ref_id"])
+    if not p or not cyc:
+        raise EngineError("这一页已被删除")
+    return _cut_one_page(cyc, p, eng, run)
+
+
+def _cut_finish(job: dict, units: list[dict]) -> tuple[dict, str]:
+    eng = get_engine((job.get("payload") or {}).get("engine"), purpose="cut")
+    done = [u.get("result") or {} for u in units if u["status"] == "done"]
+    if done:
+        _summarized(job["ref_id"])
+    return _cut_result(done, [u["error"] for u in units if u["status"] == "failed"], eng), "切题完成"
+
+
+workqueue.HANDLERS["cut_pages"] = workqueue.Handler(
+    "cut", "汇总只切题", _cut_unit, _cut_finish, lambda u, j, msg, engine: _cut_failed(u["ref_id"], msg, engine)
+)
+
+
+def _read_unit(unit: dict, job: dict, eng, run) -> dict:
+    p = db.q1("SELECT * FROM pages WHERE id=?", unit["ref_id"])
+    if not p:
+        raise EngineError("这一页已被删除")
+    read = eng.read_student(pdfutil.abs_path(p["rel_path"]))
+    run.record_usage(eng.last_usage, images=1)
+    students.record_read(p["id"], read)
+    return {"count": 1}
+
+
+def _read_finish(job: dict, units: list[dict]) -> tuple[dict, str]:
+    done = sum(u["status"] == "done" for u in units)
+    return {"count": done, "failed": len(units) - done}, f"已读完 {done} 页的姓名"
+
+
+workqueue.HANDLERS["read_names"] = workqueue.Handler("parse", "识别作业姓名", _read_unit, _read_finish)
+
+
+def page_units(rows: list[dict]) -> list[dict]:
+    names = {u["id"]: u["original_name"] for u in db.q("SELECT id, original_name FROM uploads")}
+    return [
+        {"group_key": f"upload:{p['upload_id']}", "title": names.get(p["upload_id"]) or "作业", "ref_id": p["id"], "page_no": p["source_page"] or 1}
+        for p in rows
+    ]
+
+
+def queue_cut(cyc: dict, rows: list[dict], engine: str | None = None) -> int:
+    eng = _cut_engine(engine)
+    with jobs.exclusive(_cut_key(cyc["id"]), CUT_BUSY):
+        return workqueue.submit("cut_pages", "cycle", cyc["id"], page_units(rows), eng.name, unique_msg=CUT_BUSY)
 
 
 @router.post("/cycles/{cyc_id}/summarize")
@@ -553,10 +672,16 @@ def cut_cycle_pages(cyc_id: int, body: dict = Body(default={})):
         db.update("cycles", cyc_id, {"status": "summarized", "last_summarized_at": db.now()})
         return {"done_pages": 0, "total_cuts": 0, "message": "本周期页面均已切题"}
 
-    if body.get("async"):
-        jid = jobs.submit("cut_pages", "cycle", cyc_id, lambda j: run_cut_for_pages(cyc, rows, engine, j), total=len(rows))
-        return {"job_id": jid}
-    return run_cut_for_pages(cyc, rows, engine)
+    _cut_engine(engine)
+    try:
+        if body.get("async"):
+            return {"job_id": queue_cut(cyc, rows, engine)}
+        with _cutting(cyc_id):
+            return run_cut_for_pages(cyc, rows, engine)
+    except jobs.Busy as e:
+        raise HTTPException(409, str(e)) from e
+    except EngineError as e:
+        raise HTTPException(502, str(e)) from e
 
 
 @router.post("/pages/{pid}/cuts")
@@ -609,6 +734,8 @@ def patch_cut(cut_id: int, body: dict = Body(...)):
 @router.delete("/cuts/{cut_id}")
 def delete_cut(cut_id: int):
     _cut(cut_id)
+    # 先解除关联：编号会被新框复用，不解除的话新题分析时会覆盖这道旧错题
+    db.execute("UPDATE wrong_items SET cut_id=NULL WHERE cut_id=?", cut_id)
     db.execute("DELETE FROM question_cuts WHERE id=?", cut_id)
     return {"ok": True}
 

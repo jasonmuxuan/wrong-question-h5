@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from . import db
 
@@ -237,3 +238,63 @@ def rank_candidates(
         scored.append((sort_key, {"id": cid, "book_id": bid, "score": score}))
     scored.sort(key=lambda x: x[0])
     return [item for _, item in scored[:top]]
+
+
+_GENERIC_KP = re.compile(r"性质|用途|概念|定义|判断|认识|方法|原理|特点|意义|分类|有关|实验|基本|操作|[与和及其]")
+
+
+def _kp_link(a: str, b: str, canon: Callable[[str], str]) -> str | None:
+    """两个知识点名称的关系：same 同一知识点 / near 一个包含另一个；只靠“性质与用途”这类泛词相同不算。"""
+    na, nb = norm_kp(a), norm_kp(b)
+    if not na or not nb:
+        return None
+    if na == nb or canon(a) == canon(b):
+        return "same"
+    short, long = sorted((na, nb), key=len)
+    if len(short) >= 3 and short in long and len(_GENERIC_KP.sub("", short)) >= 2:
+        return "near"
+    return None
+
+
+def linked_questions(
+    wrong_item_id: int, kps: list[str], qtype: str = "", canon: Callable[[str], str] = norm_kp
+) -> list[dict]:
+    """教辅中与错题有明确关联依据的题，kps 越靠前越优先。
+
+    与 rank_candidates 不同：这里不使用题干文字相似度，宁可少列，也不把无关题当成举一反三。
+    canon 把名称归到课程知识点树上的标准名，用来识别写法不同的同一知识点。
+    依据 type：picked 老师在讲义里选过 / same 同一知识点 / near 相近知识点 / text 题干直接提到该知识点。
+    """
+    picked = {
+        r["book_question_id"]
+        for r in db.q(
+            # 错题删除后编号会被复用，早于本题的讲义记录属于已删除的旧题
+            "SELECT i.book_question_id FROM handout_items i JOIN handouts h ON h.id=i.handout_id JOIN wrong_items w ON w.id=i.wrong_item_id "
+            "WHERE i.wrong_item_id=? AND i.origin='manual_search' AND i.book_question_id IS NOT NULL AND h.created_at>=w.created_at",
+            wrong_item_id,
+        )
+    }
+    rows = db.q("SELECT id, stem_text, options, knowledge_points, qtype, answer_text FROM book_questions")
+    texts = {r["id"]: f"{r['stem_text'] or ''} {' '.join(str(o) for o in (r['options'] or []))}" for r in rows}
+    # “氯化钠”这类在很多题里都出现的词不能作为关联依据
+    cap = max(3, len(rows) * 0.04)
+    rare = {k for k in kps if len(k) >= 3 and 0 < sum(k in t for t in texts.values()) <= cap}
+    weight = {"picked": 4, "same": 3, "near": 2, "text": 1}
+    out = []
+    for r in rows:
+        best = None
+        for i, k in enumerate(kps):
+            cands = [(t, b) for b in (r["knowledge_points"] or []) if (t := _kp_link(k, str(b), canon))]
+            if k in rare and k in texts[r["id"]]:
+                cands.append(("text", k))
+            for t, b in cands:
+                key = (-weight[t], i)
+                if best is None or key < best[0]:
+                    best = (key, {"type": t, "kp": k, "matched": b})
+        if r["id"] in picked:
+            best = ((-weight["picked"], 0), {"type": "picked", "kp": best[1]["kp"] if best else "", "matched": ""})
+        if best:
+            (neg, i), link = best
+            out.append(((i != 0, neg, i, r["qtype"] != qtype, not r["answer_text"], r["id"]), {"id": r["id"], **link}))
+    out.sort(key=lambda x: x[0])
+    return [x for _, x in out]

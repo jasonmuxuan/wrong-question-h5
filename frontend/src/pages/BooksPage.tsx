@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { BookOpen, CheckSquare, FileCode2, FileUp, History, Layers, Search, Sparkles, Square, Trash2, X } from 'lucide-react';
-import { apiDelete, apiGet, apiPost, isEngineConfigError, toast, uploadWithProgress } from '../api/client';
+import { BookOpen, CheckSquare, FileCode2, FileUp, History, Search, Sparkles, Square, Trash2 } from 'lucide-react';
+import { apiDelete, apiGet, apiPatch, apiPost, isEngineConfigError, toast, uploadWithProgress } from '../api/client';
 import { MascotBot } from '../components/CartoonArt';
 import { EngineQuickSetupModal } from '../components/EngineQuickSetupModal';
 import { MathText } from '../components/MathText';
+import { ConcurrencyPicker, QueuePanel } from '../components/QueuePanel';
 import { QCardExportModal, type QCardExportTarget } from '../components/QCardExportModal';
-import type { Book, BookParseBatch, BookParsedPageSummary, BookQuestion, EngineInfo, JobInfo } from '../api/types';
+import type { Book, BookParseBatch, BookParsedPageSummary, BookQuestion, EngineInfo } from '../api/types';
 
 function expandPagesSpec(spec: string, maxPage = 99999): number[] {
   const out = new Set<number>();
@@ -33,14 +34,13 @@ export function BooksPage() {
 
   const [selectedBookId, setSelectedBookId] = useState<number | null>(null);
   const [checkedBookIds, setCheckedBookIds] = useState<number[]>([]);
-  const [pagesSpec, setPagesSpec] = useState('1-5');
+  const [pagesSpec, setPagesSpec] = useState<Record<number, string>>({});
   const [engine, setEngine] = useState('');
   const [searchQ, setSearchQ] = useState('');
   const [searchScope, setSearchScope] = useState<'current' | 'checked' | 'all'>('current');
   const [pageFilterSpec, setPageFilterSpec] = useState('');
   const [pageLimit, setPageLimit] = useState(60);
   const [busy, setBusy] = useState('');
-  const [activeJob, setActiveJob] = useState<JobInfo | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [qcardTarget, setQcardTarget] = useState<QCardExportTarget | null>(null);
   const [setupPrompt, setSetupPrompt] = useState<{ reason: string; retry?: () => void } | null>(null);
@@ -100,33 +100,6 @@ export function BooksPage() {
     enabled: books.length > 0,
   });
 
-  useEffect(() => {
-    if (!activeJob || !['queued', 'running'].includes(activeJob.status)) return;
-    const timer = window.setInterval(async () => {
-      try {
-        const j = await apiGet<JobInfo>(`/api/jobs/${activeJob.id}`, true);
-        setActiveJob(j);
-        qc.invalidateQueries({ queryKey: ['books'] });
-        qc.invalidateQueries({ queryKey: ['telemetry-summary'] });
-        if (!['queued', 'running'].includes(j.status)) {
-          window.clearInterval(timer);
-          qc.invalidateQueries({ queryKey: ['book-questions'] });
-          qc.invalidateQueries({ queryKey: ['book-parse-batches'] });
-          if (j.status === 'done') {
-            toast(j.message || '教辅拆题完成');
-          } else if (j.status === 'failed') {
-            toast(j.error || j.message || '拆题失败', 'err');
-          } else if (j.status === 'canceled') {
-            toast('已取消拆题任务');
-          }
-        }
-      } catch {
-        window.clearInterval(timer);
-      }
-    }, 900);
-    return () => window.clearInterval(timer);
-  }, [activeJob, qc]);
-
   const toggleCheckedBook = (bid: number) => {
     setCheckedBookIds((prev) => (prev.includes(bid) ? prev.filter((x) => x !== bid) : [...prev, bid]));
   };
@@ -134,13 +107,13 @@ export function BooksPage() {
   const handleUploadBooks = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
     const allFiles = Array.from(files);
-    const pdfs = allFiles.filter((f) => f.name.toLowerCase().endsWith('.pdf'));
+    const pdfs = allFiles.filter((f) => /\.(pdf|png|jpe?g|webp|bmp)$/i.test(f.name));
     if (pdfs.length === 0) {
-      toast('请选择 PDF 格式的教辅文件', 'err');
+      toast('请选择 PDF 或图片文件', 'err');
       return;
     }
     if (pdfs.length < allFiles.length) {
-      toast(`已忽略 ${allFiles.length - pdfs.length} 个非 PDF 文件`, 'err');
+      toast(`已忽略 ${allFiles.length - pdfs.length} 个不支持的文件`, 'err');
     }
 
     const uploaded: Book[] = [];
@@ -149,7 +122,7 @@ export function BooksPage() {
         const f = pdfs[i];
         const fd = new FormData();
         fd.append('file', f);
-        fd.append('title', f.name.replace(/\.pdf$/i, ''));
+        fd.append('title', f.name.replace(/\.[a-z]+$/i, ''));
         setBusy(`正在上传第 ${i + 1}/${pdfs.length} 本《${f.name}》（0%）…`);
         const b = await uploadWithProgress<Book>('/api/books', fd, (pct) => {
           setBusy(`正在上传第 ${i + 1}/${pdfs.length} 本《${f.name}》（${pct}%）…`);
@@ -163,7 +136,7 @@ export function BooksPage() {
         toast(
           uploaded.length === 1
             ? `已上传《${uploaded[0].title}》（共 ${uploaded[0].page_count} 页）`
-            : `已批量上传 ${uploaded.length} 本教辅并自动勾选，可直接批量拆题`,
+            : `已上传 ${uploaded.length} 份并勾选，可以直接开始拆`,
         );
       }
     } finally {
@@ -171,84 +144,39 @@ export function BooksPage() {
     }
   };
 
-  const handleParsePages = async (all = false) => {
-    const targetIds = validCheckedIds.length > 0 ? validCheckedIds : activeBook ? [activeBook.id] : [];
-    if (targetIds.length === 0) return;
+  const targets = validCheckedIds.length > 0 ? books.filter((b) => validCheckedIds.includes(b.id)) : activeBook ? [activeBook] : [];
 
-    if (targetIds.length > 1 || all) {
-      setBusy(
-        targetIds.length > 1
-          ? `正在提交 ${targetIds.length} 本教辅批量拆题任务…`
-          : `正在提交《${activeBook?.title || ''}》全书拆题任务…`,
-      );
-      try {
-        const res = await apiPost<{
-          job_id?: number;
-          queued_books?: number;
-          queued_pages?: number;
-          pages?: number;
-          questions?: number;
-          message?: string;
-        }>('/api/books/batch-parse', {
-          book_ids: targetIds,
-          all,
-          pages: all ? undefined : pagesSpec,
-          engine: engine || undefined,
-          async: true,
-        });
-        if (res.job_id) {
-          setActiveJob({
-            id: res.job_id,
-            kind: 'books_batch_parse',
-            status: 'running',
-            progress: 0,
-            total: res.queued_pages || 0,
-            message: `已启动 ${res.queued_books || targetIds.length} 本教辅拆题（共 ${res.queued_pages || 0} 页）`,
-          });
-        } else {
-          toast(res.message || '所选页均已拆题');
-        }
-      } catch (err) {
-        if (isEngineConfigError(err)) {
-          setSetupPrompt({
-            reason: err instanceof Error ? err.message : '拆题引擎未配置',
-            retry: () => handleParsePages(all),
-          });
-        }
-      } finally {
-        setBusy('');
-      }
-      return;
-    }
-
-    const bid = targetIds[0];
-    setBusy(`正在拆解第 ${pagesSpec} 页…`);
+  const handleStart = async () => {
+    if (!targets.length || busy) return;
+    setBusy('正在提交…');
     try {
-      const res = await apiPost<{ pages: number; questions: number; message?: string }>(`/api/books/${bid}/parse`, {
-        all: false,
-        pages: pagesSpec,
+      const res = await apiPost<{ job_id?: number; queued_books?: number; queued_pages?: number; message?: string }>('/api/books/batch-parse', {
+        books: targets.map((b) => ({ id: b.id, pages: (pagesSpec[b.id] || '').trim() })),
         engine: engine || undefined,
+        async: true,
       });
-      toast(res.message || `拆题完成：处理 ${res.pages} 页，入库 ${res.questions} 题`);
-      if (res.pages > 0 && validCheckedIds.length <= 1) {
-        setSearchScope('current');
-        setPageFilterSpec(pagesSpec.trim());
-        setPageLimit(60);
-      }
-      qc.invalidateQueries({ queryKey: ['books'] });
-      qc.invalidateQueries({ queryKey: ['book-questions'] });
-      qc.invalidateQueries({ queryKey: ['book-parse-batches'] });
+      toast(res.job_id ? `开始拆 ${res.queued_books} 份，共 ${res.queued_pages} 页` : res.message || '这些页都拆过了');
+      if (res.job_id) setCheckedBookIds([]);
+      qc.invalidateQueries({ queryKey: ['queue'] });
       qc.invalidateQueries({ queryKey: ['telemetry-summary'] });
     } catch (err) {
       if (isEngineConfigError(err)) {
-        setSetupPrompt({
-          reason: err instanceof Error ? err.message : '拆题引擎未配置',
-          retry: () => handleParsePages(all),
-        });
+        setSetupPrompt({ reason: err instanceof Error ? err.message : '拆题引擎未配置', retry: () => handleStart() });
       }
     } finally {
       setBusy('');
     }
+  };
+
+  const openPage = (bookId: number, page: number) => {
+    setSelectedBookId(bookId);
+    setSearchScope('current');
+    setSearchQ('');
+    // 切换文件时会清空页码筛选，等切换完成后再填
+    window.setTimeout(() => {
+      setPageFilterSpec(String(page));
+      document.getElementById('book-questions')?.scrollIntoView({ behavior: 'smooth' });
+    }, 60);
   };
 
   const defaultParseInfo = (enginesQ.data || []).find(
@@ -257,9 +185,6 @@ export function BooksPage() {
   const needsEngineSetup = Boolean(
     defaultParseInfo && (!defaultParseInfo.configured || defaultParseInfo.name === 'mock'),
   );
-
-  const isJobRunning = Boolean(activeJob && ['queued', 'running'].includes(activeJob.status));
-  const parseTargetCount = validCheckedIds.length > 0 ? validCheckedIds.length : activeBook ? 1 : 0;
 
   return (
     <div
@@ -289,23 +214,18 @@ export function BooksPage() {
           </div>
           <div>
             <h1 className="text-lg font-extrabold flex items-center gap-2">
-              教辅 PDF 拆题与检索库
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800">
-                支持多本上传拆题
-              </span>
+              教辅与试卷拆题
             </h1>
-            <p className="text-xs text-ink-muted mt-0.5">
-              可一次多选或拖拽多本教辅 PDF 上传 → 勾选多本批量按页/全书拆题入库 → 为错题一对多匹配同类变式
-            </p>
+            <p className="text-xs text-ink-muted mt-0.5">勾选几份一起拆，同时处理，拆好的题进入检索库</p>
           </div>
         </div>
         <button onClick={() => fileRef.current?.click()} className="btn btn-primary text-xs">
-          <FileUp className="w-4 h-4" /> 上传教辅 PDF（支持多选）
+          <FileUp className="w-4 h-4" /> 上传文件（可多选）
         </button>
         <input
           ref={fileRef}
           type="file"
-          accept=".pdf"
+          accept=".pdf,image/*"
           multiple
           className="hidden"
           onChange={(e) => {
@@ -339,60 +259,7 @@ export function BooksPage() {
         </div>
       )}
 
-      {activeJob && (
-        <div
-          className={`card p-3.5 space-y-2 border ${
-            activeJob.status === 'failed'
-              ? 'bg-rose-50 border-rose-200'
-              : activeJob.status === 'done'
-              ? 'bg-emerald-50 border-emerald-200'
-              : 'bg-blue-50/80 border-blue-200'
-          }`}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="font-bold text-ink-primary flex items-center gap-2">
-              <Layers className="w-4 h-4 text-brand" />
-              <span>{activeJob.message}</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="font-semibold text-ink-secondary">
-                {activeJob.progress} / {activeJob.total || 1} 页
-              </span>
-              {isJobRunning ? (
-                <button
-                  onClick={async () => {
-                    await apiPost(`/api/jobs/${activeJob.id}/cancel`);
-                    toast('正在取消批量拆题任务…');
-                  }}
-                  className="btn btn-outline text-[11px] py-0.5 px-2 text-rose-600"
-                >
-                  取消任务
-                </button>
-              ) : (
-                <button onClick={() => setActiveJob(null)} className="text-ink-muted hover:text-ink-primary">
-                  <X className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-          </div>
-          <div className="h-2 rounded-full bg-white/80 overflow-hidden border border-slate-200">
-            <div
-              className={`h-full transition-all duration-300 ${
-                activeJob.status === 'failed'
-                  ? 'bg-rose-500'
-                  : activeJob.status === 'done'
-                  ? 'bg-emerald-500'
-                  : 'bg-brand'
-              }`}
-              style={{
-                width: `${
-                  activeJob.total > 0 ? Math.min(100, Math.round((activeJob.progress / activeJob.total) * 100)) : 0
-                }%`,
-              }}
-            />
-          </div>
-        </div>
-      )}
+      <QueuePanel onOpenPage={openPage} />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* 左侧教辅列表（支持多选批量拆题 + 单本点击浏览） */}
@@ -453,19 +320,43 @@ export function BooksPage() {
                       checked={checked}
                       onClick={(e) => e.stopPropagation()}
                       onChange={() => toggleCheckedBook(b.id)}
-                      title="勾选参与多本批量拆题或联合检索"
+                      aria-label={`选择 ${b.title}`}
                       className="mt-1 h-4 w-4 rounded border-slate-300 text-brand focus:ring-brand cursor-pointer shrink-0"
                     />
                     <div className="min-w-0">
                       <div className="font-bold text-sm text-ink-primary break-words">{b.title}</div>
                       <div className="text-xs text-ink-muted mt-1 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          title={`点击改成${b.kind === 'paper' ? '教辅' : '试卷'}`}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            await apiPatch(`/api/books/${b.id}`, { kind: b.kind === 'paper' ? 'book' : 'paper' });
+                            qc.invalidateQueries({ queryKey: ['books'] });
+                          }}
+                          className="px-1.5 rounded bg-blue-50 text-blue-800 font-bold"
+                        >
+                          {b.kind === 'paper' ? '试卷' : '教辅'}
+                        </button>
                         <span>{b.page_count} 页</span>
                         <span>{b.has_text_layer ? '有文字层' : '扫描版'}</span>
                         <span className="text-emerald-700 font-medium">
                           已拆 {b.parsed_pages}/{b.page_count} 页
                         </span>
                         <span className="text-brand font-semibold">共 {b.question_count} 题</span>
+                        {b.failed_pages > 0 && <span className="text-rose-700">{b.failed_pages} 页没拆成</span>}
                       </div>
+                      {checked && (
+                        <label className="mt-2 flex items-center gap-2 text-xs" onClick={(e) => e.stopPropagation()}>
+                          页码
+                          <input
+                            value={pagesSpec[b.id] || ''}
+                            onChange={(e) => setPagesSpec((p) => ({ ...p, [b.id]: e.target.value }))}
+                            placeholder={`全部（1-${b.page_count}）`}
+                            className="input w-36 text-xs py-1"
+                          />
+                        </label>
+                      )}
                     </div>
                   </div>
                   <button
@@ -487,58 +378,21 @@ export function BooksPage() {
           {books.length === 0 && (
             <div className="card p-6 text-center flex flex-col items-center gap-2 text-xs text-ink-muted">
               <MascotBot mood="happy" size={56} />
-              <div>尚未上传教辅 PDF，可一次拖入或多选多本 PDF 上传。</div>
+              <div>还没有文件。把教辅或试卷拖进来，可以一次多份。</div>
             </div>
           )}
         </div>
 
         {/* 右侧拆题与题目检索 */}
-        <div className="lg:col-span-8 space-y-3">
+        <div id="book-questions" className="lg:col-span-8 space-y-3 scroll-mt-4">
           {activeBook && (
             <div className="card p-4 space-y-3">
-              {/* 拆题目标提示条 */}
-              <div className="rounded-xl bg-subtle border border-border-light px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-bold text-ink-primary">
-                    {validCheckedIds.length > 0
-                      ? `批量拆题目标（已勾选 ${validCheckedIds.length} 本）：`
-                      : `当前浏览教辅：`}
-                  </span>
-                  {validCheckedIds.length > 0 ? (
-                    books
-                      .filter((b) => validCheckedIds.includes(b.id))
-                      .map((b) => (
-                        <span
-                          key={b.id}
-                          className="px-2 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-brand font-semibold"
-                        >
-                          {b.title}
-                        </span>
-                      ))
-                  ) : (
-                    <span className="px-2 py-0.5 rounded-full bg-white border border-border-light text-ink-secondary font-semibold">
-                      {activeBook.title}（勾选左侧复选框可多本同时拆题）
-                    </span>
-                  )}
-                </div>
-                {validCheckedIds.length > 0 && (
-                  <button
-                    onClick={() => setCheckedBookIds([])}
-                    className="text-[11px] text-ink-muted hover:text-ink-primary underline"
-                  >
-                    仅拆当前浏览
-                  </button>
-                )}
-              </div>
-
               <div className="flex flex-wrap items-center gap-2">
-                <input
-                  value={pagesSpec}
-                  onChange={(e) => setPagesSpec(e.target.value)}
-                  placeholder="页码如 1-5,8"
-                  className="input w-32 text-xs"
-                />
-                <select value={engine} onChange={(e) => setEngine(e.target.value)} className="input w-auto text-xs">
+                <button disabled={Boolean(busy) || !targets.length} onClick={handleStart} className="btn btn-primary text-xs">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {targets.length > 1 ? `开始拆这 ${targets.length} 份` : `开始拆《${targets[0]?.title.slice(0, 12) || ''}${(targets[0]?.title.length || 0) > 12 ? '…' : ''}》`}
+                </button>
+                <select aria-label="拆题引擎" value={engine} onChange={(e) => setEngine(e.target.value)} className="input w-auto max-w-[220px] text-xs">
                   <option value="">拆题引擎：默认</option>
                   {enginesQ.data?.map((e) => (
                     <option key={e.name} value={e.name}>
@@ -546,25 +400,13 @@ export function BooksPage() {
                     </option>
                   ))}
                 </select>
-                <button
-                  disabled={isJobRunning || parseTargetCount === 0}
-                  onClick={() => handleParsePages(false)}
-                  className="btn btn-primary text-xs"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  {validCheckedIds.length > 1
-                    ? `批量拆解指定页 (${validCheckedIds.length}本)`
-                    : '拆解指定页'}
-                </button>
-                <button
-                  disabled={isJobRunning || parseTargetCount === 0}
-                  onClick={() => handleParsePages(true)}
-                  className="btn btn-soft text-xs"
-                >
-                  {validCheckedIds.length > 1
-                    ? `批量全书拆题 (${validCheckedIds.length}本)`
-                    : '全书拆题'}
-                </button>
+                <ConcurrencyPicker />
+                <span className="basis-full text-xs text-ink-muted">
+                  {validCheckedIds.length > 0 ? '可以在左边给每份填页码；拆过的页会自动跳过。' : '在左边勾选几份，可以一起拆；拆过的页会自动跳过。'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
                 {(activeBook.question_count || 0) > 0 && (
                   <button
                     onClick={() =>

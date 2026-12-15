@@ -5,9 +5,9 @@ import logging
 import threading
 from datetime import datetime
 
-from . import db
+from . import db, jobs
 from .config import load_settings, save_settings
-from .routes_collect import run_cut_for_pages
+from .routes_collect import queue_cut
 
 _log = logging.getLogger("wrong-question-h5.scheduler")
 _stop = threading.Event()
@@ -27,11 +27,17 @@ def check_due_cycles() -> int:
         now_iso,
     )
     for cyc in due_cycles:
+        if db.q1(
+            "SELECT 1 x FROM jobs WHERE kind='cut_pages' AND ref_id=? AND status='canceled' AND updated_at>=? LIMIT 1", cyc["id"], cyc["trigger_at"]
+        ):
+            continue  # 到点之后老师取消过，不再自动重来
         pending = db.q("SELECT * FROM pages WHERE cycle_id=? AND cut_status='pending' ORDER BY id", cyc["id"])
         if pending:
             try:
-                run_cut_for_pages(cyc, pending)
+                queue_cut(cyc, pending)
                 triggered += 1
+            except jobs.Busy:
+                pass  # 正在切，完成后状态会更新
             except Exception:  # noqa: BLE001
                 _log.exception("scheduled cut failed for cycle %s", cyc["id"])
 
@@ -46,8 +52,10 @@ def check_due_cycles() -> int:
                     pending = db.q("SELECT * FROM pages WHERE cycle_id=? AND cut_status='pending' ORDER BY id", cyc["id"])
                     if pending:
                         try:
-                            run_cut_for_pages(cyc, pending)
+                            queue_cut(cyc, pending)
                             triggered += 1
+                        except jobs.Busy:
+                            pass  # 正在切，完成后状态会更新
                         except Exception:  # noqa: BLE001
                             _log.exception("weekly cut failed for cycle %s", cyc["id"])
     return triggered

@@ -19,6 +19,8 @@ ERROR_TAGS = [
 ]
 QTYPES = ["选择题", "填空题", "判断题", "计算题", "解答题", "实验题", "作图题", "阅读理解", "其他"]
 SUBJECTS = ["数学", "物理", "化学", "生物", "语文", "英语", "科学", "其他"]
+# 错题学科归属可选值（比教辅拆题用的 SUBJECTS 更全，与课程知识点树一致）
+ITEM_SUBJECTS = ["语文", "数学", "英语", "物理", "化学", "生物", "历史", "地理", "道德与法治", "政治", "科学"]
 ROLES = [
     {"id": "parent", "label": "家长端"},
     {"id": "student", "label": "学生端"},
@@ -28,6 +30,10 @@ ROLES = [
 
 class EngineError(Exception):
     pass
+
+
+class QuotaExceeded(EngineError):
+    """额度用尽：重试没有意义，要等恢复或换引擎。"""
 
 
 def extract_json(text: str):
@@ -96,6 +102,18 @@ def _tags(v, allowed: list[str] | None = None) -> list[str]:
     return list(dict.fromkeys(out)) or ["概念不清"]
 
 
+def _cross_kps(v, subject: str) -> list[dict]:
+    """跨学科知识点：只收学科合法、且与本题学科不同的条目，最多 2 个。"""
+    out = []
+    for c in v if isinstance(v, list) else []:
+        if not isinstance(c, dict):
+            continue
+        s, n = str(c.get("subject") or "").strip(), str(c.get("name") or "").strip()
+        if s in ITEM_SUBJECTS and s != subject and n:
+            out.append({"subject": s, "name": n})
+    return out[:2]
+
+
 def _strs(v) -> list[str]:
     if isinstance(v, str):
         v = re.split(r"[，,、;；]", v)
@@ -107,6 +125,7 @@ class QuestionPipelineAdapter:
     label = "base"
     kind = "api"
     last_usage: dict | None = None
+    last_student: dict | None = None  # 最近一次切题顺带读到的姓名学号 {name, student_no, bbox}；None 表示该引擎不读
 
     def model_display(self) -> str:
         return self.name
@@ -120,6 +139,10 @@ class QuestionPipelineAdapter:
     def detect_question_cuts(self, image: Path, subject: str) -> list[dict]:
         """只切题，不做批改。返回 [{seq_no, bbox:[x0,y0,x1,y1], preview_text}]。"""
         raise NotImplementedError
+
+    def read_student(self, image: Path) -> dict:
+        """只读作业上手写的姓名和学号，返回 {name, student_no, bbox}。"""
+        raise EngineError("这个引擎不能读姓名，请换一个视觉引擎")
 
     def structure_and_diagnose(self, cut_image: Path, subject: str, note: str = "") -> dict:
         """把单道选中的错题结构化，并分析错因。"""
@@ -144,6 +167,17 @@ class QuestionPipelineAdapter:
         raise NotImplementedError
 
 
+NAME_RULE = (
+    "student 填页面上学生本人手写的姓名和学号（通常在页眉“姓名”“学号”栏）；逐字照抄，不要猜，看不清的字写 □，"
+    "没写就填空字符串；不要把班级、学校、老师或印刷的人名当成学生姓名。bbox 是姓名所在位置，没有则 null。"
+)
+
+
+def _student(v) -> dict:
+    v = v if isinstance(v, dict) else {}
+    return {"name": str(v.get("name") or "").strip()[:20], "student_no": str(v.get("student_no") or "").strip()[:30], "bbox": _bbox(v.get("bbox"))}
+
+
 COORD_RULE = "坐标一律使用相对整张图片的 0~1000 归一化 [x0,y0,x1,y1]（左上到右下）。"
 
 
@@ -159,9 +193,11 @@ class VLMBaseEngine(QuestionPipelineAdapter):
         for _ in range(2):
             try:
                 return extract_json(self._call(prompt, images))
+            except QuotaExceeded:
+                raise
             except EngineError as e:
                 last = e
-                if any(k in str(e) for k in ("未填写", "未配置", "401", "403")):
+                if any(k in str(e) for k in ("未填写", "未配置", "401", "403", "429", "超时")):
                     break
         raise last  # type: ignore[misc]
 
@@ -172,10 +208,13 @@ class VLMBaseEngine(QuestionPipelineAdapter):
     def detect_question_cuts(self, image: Path, subject: str) -> list[dict]:
         prompt = f"""你是{subject}教研助手。图片是一页学生拍照上传的作业、试卷或练习册（可能是整页多题，也可能是单道错题）。
 【重要】：不要批改对错，不要打分！你的唯一任务是把图片上可见的每一道独立题目框出来（包含题干、选项/插图以及该题对应的手写解答区）。
+{NAME_RULE}
 {COORD_RULE}
 只输出 JSON：
-{{"cuts":[{{"seq_no":1,"bbox":[x0,y0,x1,y1],"preview_text":"题干前25字预览"}}]}}"""
+{{"student":{{"name":"","student_no":"","bbox":null}},"cuts":[{{"seq_no":1,"bbox":[x0,y0,x1,y1],"preview_text":"题干前25字预览"}}]}}"""
+        self.last_student = None
         data = self._ask(prompt, [image])
+        self.last_student = _student(data.get("student") if isinstance(data, dict) else None)
         raw = data.get("cuts") if isinstance(data, dict) else (data if isinstance(data, list) else [])
         out = []
         for idx, it in enumerate(raw or [], 1):
@@ -189,27 +228,38 @@ class VLMBaseEngine(QuestionPipelineAdapter):
                     "preview_text": str(it.get("preview_text") or f"第 {idx} 题区域")[:60],
                 }
             )
-        if not out:
-            out.append({"seq_no": 1, "bbox": [30.0, 30.0, 970.0, 970.0], "preview_text": "整图单题区域"})
         return out
+
+    def read_student(self, image: Path) -> dict:
+        data = self._ask(
+            f"图片是一页学生作业或试卷。{NAME_RULE}\n{COORD_RULE}\n只输出 JSON："
+            '{"student":{"name":"","student_no":"","bbox":null}}',
+            [image],
+        )
+        return _student(data.get("student") if isinstance(data, dict) else None)
 
     def structure_and_diagnose(self, cut_image: Path, subject: str, note: str = "") -> dict:
         note_hint = f"\n上传人补充备注：{note}" if note else ""
         prompt = f"""你是资深{subject}老师。图片是一道已被老师/家长/学生手动标记为「错题」的切题裁剪图（可能包含手写选项字母、圈画涂改或解题过程）。{note_hint}
-请完成以下两项核心任务：
+请完成以下三项任务：
 1. **题目结构化**：完整还原打印体题干（含公式用 $...$ LaTeX，如化学式写 $\\mathrm{{Na_2CO_3}}$），提取题型、选择题四个选项列表 `options`（完整保留 A/B/C/D）、1~3 个核心知识点标签，以及本题正确的标准答案 `correct_answer`。如有非手写配图，标出 `figure_bbox`（没有则 null）。
 2. **主观错因评判 + 客观错因标签**：
    - 【重要】：本题已被标记为错题。请先根据学科知识核对本题真正的正确答案，再仔细观察图中学生手写选了哪个选项（或写了哪些步骤）。
    - 如果学生手写选中了某错误选项，请重点**根据该干扰选项的迷惑点，推理学生产生错误的主观认知原因**（例如混淆了哪两位科学家的贡献、记反了哪条性质/公式、漏看了“错误的/不正确的”关键字等）；即使图中选项看似接近或仅留有圈选痕迹，也要结合本题易错点给出明确的主观错因判断，**禁止敷衍回答“无法判断实际错因”**。
    - 客观错因标签请严格从字典 [{' / '.join(ERROR_TAGS)}] 中挑选 1~2 个最精准的标签（优先选「概念不清 / 记忆混淆 / 审题错误 / 公式误用 / 计算失误」等具体标签）。
+3. **学科与跨学科知识点**：
+   - `subject`：按题目内容判断本题真正所属学科（上传时登记的是“{subject}”，可能填错），从 [{' / '.join(ITEM_SUBJECTS)}] 中选一个；`knowledge_points` 使用该学科教材中的规范考点名。
+   - `cross_subject_kps`：**只有解题步骤确实要用到另一学科的知识时才填**（例如物理题需要列一次函数求解），最多 2 个，写明学科和规范考点名。仅仅是题目背景涉及其他学科、或只用到基本四则运算，都不算。没有就返回空数组。
 {COORD_RULE}
 只输出 JSON：
 {{
+  "subject": "本题所属学科",
   "stem_text": "完整题干原文（不含选项与手写过程）",
   "qtype": "{' / '.join(QTYPES)} 之一",
   "options": ["A. ...", "B. ...", "C. ...", "D. ..."],
   "correct_answer": "本题正确答案及一句话依据",
   "knowledge_points": ["知识点1", "知识点2"],
+  "cross_subject_kps": [{{"subject": "另一学科", "name": "考点名"}}] 或 [],
   "figure_bbox": [x0,y0,x1,y1] 或 null,
   "handwritten_summary": "学生手写痕迹（如：题干末尾手写选 D / 第2步移项未变号 / 空白未动笔）",
   "error_tags": ["客观错因标签1"],
@@ -220,7 +270,11 @@ class VLMBaseEngine(QuestionPipelineAdapter):
         if not isinstance(d, dict):
             d = {}
         qt = str(d.get("qtype") or "解答题")
+        real_subject = str(d.get("subject") or "").strip()
+        real_subject = real_subject if real_subject in ITEM_SUBJECTS else ""
         return {
+            "subject": real_subject,
+            "cross_subject_kps": _cross_kps(d.get("cross_subject_kps"), real_subject or subject),
             "stem_text": str(d.get("stem_text") or "（未识别出清晰题干，请人工补录）").strip(),
             "qtype": qt if qt in QTYPES else "解答题",
             "options": [str(x).strip() for x in (d.get("options") or []) if str(x).strip()],

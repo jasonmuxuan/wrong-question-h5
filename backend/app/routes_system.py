@@ -14,7 +14,7 @@ import pymupdf
 from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import FileResponse
 
-from . import db, jobs, matching, pdfutil, telemetry
+from . import db, jobs, matching, pdfutil, telemetry, workqueue
 from .config import DATA_DIR, FILES_DIR, LAN_ENABLED, PORT, VERSION, load_settings, public_settings, save_settings
 from .engines import EngineError, ERROR_TAGS, QTYPES, ROLES, SUBJECTS, discover_local_cli_engines, get_engine, list_engines
 from .engines.remote import _is_local_url
@@ -561,7 +561,7 @@ def get_job(jid: int):
 
 @router.post("/jobs/{jid}/cancel")
 def cancel_job(jid: int):
-    j = jobs.cancel(jid)
+    j = workqueue.cancel(jid) if workqueue.owns(jid) else jobs.cancel(jid)
     if not j:
         raise HTTPException(404, "任务不存在")
     return j

@@ -156,6 +156,17 @@ def _match_wrong_item(
     }
 
 
+def record_practice(hid: int) -> None:
+    """排给学生的练习记到对应错题名下，老师之后标记会没会。"""
+    from .routes_students import save_practice
+
+    for it in db.q("SELECT * FROM handout_items WHERE handout_id=? AND wrong_item_id IS NOT NULL AND book_question_id IS NOT NULL AND included=1", hid):
+        q = db.q1("SELECT q.*, b.title book_title FROM book_questions q JOIN books b ON b.id=q.book_id WHERE q.id=?", it["book_question_id"])
+        if q:
+            title = f"{q['book_title']} 第 {q['pdf_page']} 页 {q['label']}".strip()
+            save_practice(it["wrong_item_id"], {**q, "source_key": f"bq:{q['id']}", "title": title}, None)
+
+
 @router.post("/handouts/compose")
 def compose_handout(body: dict = Body(...)):
     cycle_id = body.get("cycle_id")
@@ -213,6 +224,8 @@ def compose_handout(body: dict = Body(...)):
                 **m,
             },
         )
+    if body.get("record_practice"):
+        record_practice(hid)
     return handout_out(_handout(hid))
 
 

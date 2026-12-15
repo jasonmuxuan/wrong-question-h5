@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import functools
 import io
+import threading
 from pathlib import Path
 
 import pymupdf
@@ -12,6 +14,20 @@ from .config import FILES_DIR
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
 MAX_SIDE = 2600
+
+
+_pdf_lock = threading.RLock()
+
+
+def _one_at_a_time(fn):
+    """PyMuPDF 不支持多线程同时使用，所有 PDF 操作排队执行。"""
+
+    @functools.wraps(fn)
+    def wrap(*a, **k):
+        with _pdf_lock:
+            return fn(*a, **k)
+
+    return wrap
 
 
 def rel(p: Path) -> str:
@@ -50,11 +66,13 @@ def normalize_image(src: Path | bytes, dst: Path) -> tuple[int, int]:
     return im.size
 
 
+@_one_at_a_time
 def pdf_page_count(p: Path) -> int:
     with pymupdf.open(p) as doc:
         return doc.page_count
 
 
+@_one_at_a_time
 def render_pdf_page(pdf: Path, index0: int, dst: Path, dpi: int = 160) -> tuple[int, int]:
     with pymupdf.open(pdf) as doc:
         page = doc.load_page(index0)
@@ -64,6 +82,7 @@ def render_pdf_page(pdf: Path, index0: int, dst: Path, dpi: int = 160) -> tuple[
         return pix.width, pix.height
 
 
+@_one_at_a_time
 def probe_pdf(p: Path) -> dict:
     with pymupdf.open(p) as doc:
         n = doc.page_count
@@ -77,6 +96,7 @@ def probe_pdf(p: Path) -> dict:
     }
 
 
+@_one_at_a_time
 def page_text(pdf: Path, index0: int) -> str:
     with pymupdf.open(pdf) as doc:
         return doc.load_page(index0).get_text("text")

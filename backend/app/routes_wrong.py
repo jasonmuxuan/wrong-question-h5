@@ -4,9 +4,10 @@ from __future__ import annotations
 import time
 from fastapi import APIRouter, Body, HTTPException
 
-from . import db, jobs, pdfutil, telemetry
+from . import db, jobs, kpgraph, pdfutil, telemetry, workqueue
 from .config import FILES_DIR
 from .engines import get_engine
+from .engines.base import EngineError
 
 router = APIRouter(prefix="/api")
 
@@ -25,73 +26,117 @@ def wrong_out(w: dict) -> dict:
     }
 
 
-def _run_structure(cyc: dict, cuts: list[dict], engine_name: str | None = None, jid: int | None = None) -> list[dict]:
+STRUCTURE_BUSY = "这批错题正在分析，请等这次完成"
+
+
+def _parse_engine(engine_name: str | None):
     eng = get_engine(engine_name, purpose="parse")
     ok, err = eng.configured()
     if not ok:
         raise HTTPException(400, f"解析引擎 {eng.label} 未配置：{err}")
+    return eng
 
-    out = []
+
+def _structure_one(eng, run, cyc: dict, c: dict) -> dict:
+    if not c.get("crop_rel_path"):
+        raise EngineError("缺少题目裁剪图，请重新画框")
+    crop_path = pdfutil.abs_path(c["crop_rel_path"])
+    p = db.q1("SELECT upload_id FROM pages WHERE id=?", c["page_id"])
+    u = db.q1("SELECT note FROM uploads WHERE id=?", p["upload_id"]) if p else None
+    note = (u or {}).get("note") or ""
+    t0 = time.time()
+    res = eng.structure_and_diagnose(crop_path, cyc.get("subject") or "数学", note=note)
+    item_dur = max(1, int((time.time() - t0) * 1000))
+    usage = eng.last_usage or {}
+    run.record_usage(usage, images=1)
+    fig_rel = None
+    if res.get("figure_bbox"):
+        fig_dst = FILES_DIR / "cuts" / str(cyc["id"]) / f"fig_c{c['id']}.png"
+        pdfutil.crop_bbox(crop_path, res["figure_bbox"], fig_dst, pad=6)
+        fig_rel = pdfutil.rel(fig_dst)
+
+    with db.tx():  # 读归属和写错题要一气呵成，否则老师这时改归属会被盖掉
+        cur = db.q1("SELECT student_id FROM question_cuts WHERE id=? AND crop_rel_path=?", c["id"], c["crop_rel_path"])
+        if not cur:
+            raise EngineError("分析期间这个题目框被删除或改动了，结果没有保存")
+
+        existing = db.q1("SELECT id FROM wrong_items WHERE cut_id=?", c["id"])
+        data = {
+            "cut_id": c["id"],
+            "cycle_id": cyc["id"],
+            "class_id": cyc["class_id"],
+            "student_id": cur["student_id"],  # 分析期间老师可能改过归属，以现在的为准
+            "page_id": c["page_id"],
+            "subject": res.get("subject") or cyc.get("subject") or "数学",
+            "stem_text": res["stem_text"],
+            "qtype": res["qtype"],
+            "options": res.get("options") or [],
+            "knowledge_points": res.get("knowledge_points") or [],
+            "crop_rel_path": c["crop_rel_path"],
+            "figure_rel_path": fig_rel,
+            "handwritten_summary": res.get("handwritten_summary") or "",
+            "correct_answer": res.get("correct_answer") or "",
+            "error_tags": res.get("error_tags") or [],
+            "error_analysis": res.get("error_analysis") or "",
+            "teach_tip": res.get("teach_tip") or "",
+            "status": "draft",
+            "engine": eng.name,
+            "model_name": str(usage.get("model") or eng.model_display()),
+            "duration_ms": item_dur,
+            "tokens_used": int(usage.get("total_tokens") or 0),
+            "updated_at": db.now(),
+        }
+        if existing:
+            if kpgraph.edited_by_teacher(existing["id"]):
+                data.pop("subject")
+                data.pop("knowledge_points")
+            db.update("wrong_items", existing["id"], data)
+            wid = existing["id"]
+        else:
+            data["created_at"] = db.now()
+            wid = db.insert("wrong_items", data)
+        kpgraph.sync_item(wid, cross=res.get("cross_subject_kps") or [], subject_known=bool(res.get("subject")))
+        db.update("question_cuts", c["id"], {"structured_status": "done"})
+    return wrong_out(db.q1("SELECT * FROM wrong_items WHERE id=?", wid))
+
+
+def _run_structure(cyc: dict, cuts: list[dict], engine_name: str | None = None) -> tuple[list[dict], list[str]]:
+    """逐题结构化。单题失败不影响其余题；全部失败才抛错。返回（错题，失败原因）。"""
+    eng = _parse_engine(engine_name)
+    out: list[dict] = []
+    errors: list[str] = []
     with telemetry.track_run("错题结构化+错因", eng.name, eng.label, eng.model_display(), total_items=len(cuts)) as run:
         for idx, c in enumerate(cuts, 1):
             run.advance(idx, eng.model_display())
-            if jid is not None:
-                jobs.update(jid, progress=idx - 1, total=len(cuts), message=f"正在结构化与分析错因 {idx}/{len(cuts)}")
-            if not c.get("crop_rel_path"):
-                continue
-            crop_path = pdfutil.abs_path(c["crop_rel_path"])
-            p = db.q1("SELECT upload_id FROM pages WHERE id=?", c["page_id"])
-            u = db.q1("SELECT note FROM uploads WHERE id=?", p["upload_id"]) if p else None
-            note = (u or {}).get("note") or ""
-            t0 = time.time()
-            res = eng.structure_and_diagnose(crop_path, cyc.get("subject") or "数学", note=note)
-            item_dur = max(1, int((time.time() - t0) * 1000))
-            usage = eng.last_usage or {}
-            run.record_usage(usage, images=1)
+            try:
+                out.append(_structure_one(eng, run, cyc, c))
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"第 {c['seq_no']} 题：{str(e)[:200] or type(e).__name__}")
+        if errors and not out:
+            raise EngineError(f"错题分析失败，{errors[0]}")
+        if errors:
+            run.error = f"{len(errors)} 题失败，{errors[0]}"
 
-            fig_rel = None
-            if res.get("figure_bbox"):
-                fig_dst = FILES_DIR / "cuts" / str(cyc["id"]) / f"fig_c{c['id']}.png"
-                pdfutil.crop_bbox(crop_path, res["figure_bbox"], fig_dst, pad=6)
-                fig_rel = pdfutil.rel(fig_dst)
+    return out, errors
 
-            existing = db.q1("SELECT id FROM wrong_items WHERE cut_id=?", c["id"])
-            data = {
-                "cut_id": c["id"],
-                "cycle_id": cyc["id"],
-                "class_id": cyc["class_id"],
-                "student_id": c.get("student_id"),
-                "subject": cyc.get("subject") or "数学",
-                "stem_text": res["stem_text"],
-                "qtype": res["qtype"],
-                "options": res.get("options") or [],
-                "knowledge_points": res.get("knowledge_points") or [],
-                "crop_rel_path": c["crop_rel_path"],
-                "figure_rel_path": fig_rel,
-                "handwritten_summary": res.get("handwritten_summary") or "",
-                "correct_answer": res.get("correct_answer") or "",
-                "error_tags": res.get("error_tags") or [],
-                "error_analysis": res.get("error_analysis") or "",
-                "teach_tip": res.get("teach_tip") or "",
-                "status": "draft",
-                "engine": eng.name,
-                "model_name": str(usage.get("model") or eng.model_display()),
-                "duration_ms": item_dur,
-                "tokens_used": int(usage.get("total_tokens") or 0),
-                "updated_at": db.now(),
-            }
-            if existing:
-                db.update("wrong_items", existing["id"], data)
-                wid = existing["id"]
-            else:
-                data["created_at"] = db.now()
-                wid = db.insert("wrong_items", data)
-            db.update("question_cuts", c["id"], {"structured_status": "done"})
-            out.append(wrong_out(db.q1("SELECT * FROM wrong_items WHERE id=?", wid)))
 
-    if jid is not None:
-        jobs.update(jid, progress=len(cuts), total=len(cuts), message="错题结构化与错因分析完成")
-    return out
+def _structure_unit(unit: dict, job: dict, eng, run) -> dict:
+    c, cyc = db.q1("SELECT * FROM question_cuts WHERE id=?", unit["ref_id"]), db.q1("SELECT * FROM cycles WHERE id=?", job["ref_id"])
+    if not c or not cyc:
+        raise EngineError("这个题目框已被删除")
+    _structure_one(eng, run, cyc, c)
+    return {"count": 1}
+
+
+def _structure_finish(job: dict, units: list[dict]) -> tuple[dict, str]:
+    bad = [u for u in units if u["status"] == "failed"]
+    return (
+        {"count": sum(u["status"] == "done" for u in units), "failed": len(bad), "error": f"第 {bad[0]['page_no']} 题：{bad[0]['error']}" if bad else ""},
+        "错题分析完成",
+    )
+
+
+workqueue.HANDLERS["structure_wrong"] = workqueue.Handler("parse", "错题结构化+错因", _structure_unit, _structure_finish)
 
 
 @router.post("/cycles/{cyc_id}/structure-wrong")
@@ -118,19 +163,25 @@ def structure_wrong_cuts(cyc_id: int, body: dict = Body(default={})):
         )
 
     if not cuts:
+        if db.q1("SELECT id FROM question_cuts WHERE cycle_id=? AND is_selected_wrong=1", cyc_id):
+            raise HTTPException(400, "已勾选的错题都分析过了，没有需要处理的题")
         raise HTTPException(400, "请先在切题页勾选至少一道错题")
 
-    if body.get("async"):
-        jid = jobs.submit(
-            "structure_wrong",
-            "cycle",
-            cyc_id,
-            lambda j: {"count": len(_run_structure(cyc, cuts, engine, j))},
-            total=len(cuts),
-        )
-        return {"job_id": jid}
-    items = _run_structure(cyc, cuts, engine)
-    return {"items": items, "count": len(items)}
+    eng = _parse_engine(engine)
+    key = f"structure:{cyc_id}"
+    try:
+        with jobs.exclusive(key, STRUCTURE_BUSY):
+            if body.get("async"):
+                units = [{"group_key": f"cuts:{cyc_id}", "title": cyc["title"], "ref_id": c["id"], "page_no": c["seq_no"]} for c in cuts]
+                return {"job_id": workqueue.submit("structure_wrong", "cycle", cyc_id, units, eng.name, unique_msg=STRUCTURE_BUSY)}
+            if workqueue.open_job("structure_wrong", cyc_id):
+                raise jobs.Busy(STRUCTURE_BUSY)
+            items, errors = _run_structure(cyc, cuts, engine)
+    except jobs.Busy as e:
+        raise HTTPException(409, str(e)) from e
+    except EngineError as e:
+        raise HTTPException(502, str(e)) from e
+    return {"items": items, "count": len(items), "failed": len(errors), "error": errors[0] if errors else ""}
 
 
 @router.get("/wrong-items")
@@ -139,8 +190,18 @@ def list_wrong_items(
     class_id: int | None = None,
     student_id: int | None = None,
     status: str | None = None,
+    ids: str | None = None,
 ):
     where, args = ["1=1"], []
+    if ids is not None:
+        try:
+            id_list = [int(x) for x in ids.split(",") if x.strip()]
+        except ValueError:
+            id_list = None
+        if id_list is None or any(not 0 < x < 2**63 for x in id_list):
+            raise HTTPException(400, "ids 应为逗号分隔的错题编号")
+        where.append(f"id IN ({','.join('?' * len(id_list))})")
+        args += id_list
     for k, v in (("cycle_id", cycle_id), ("class_id", class_id), ("student_id", student_id), ("status", status)):
         if v is not None:
             where.append(f"{k}=?")
@@ -169,6 +230,8 @@ def patch_wrong_item(wid: int, body: dict = Body(...)):
     patch = {k: v for k, v in body.items() if k in allowed}
     patch["updated_at"] = db.now()
     db.update("wrong_items", wid, patch)
+    if "knowledge_points" in patch and patch["knowledge_points"] != w.get("knowledge_points"):
+        kpgraph.sync_item(wid, source="manual")
     return wrong_out(db.q1("SELECT * FROM wrong_items WHERE id=?", wid))
 
 
@@ -189,15 +252,18 @@ def reanalyze_wrong_item(wid: int, body: dict = Body(default={})):
         item_dur = max(1, int((time.time() - t0) * 1000))
         usage = eng.last_usage or {}
         run.record_usage(usage, images=1)
+    keep = kpgraph.edited_by_teacher(wid)
+    subject = None if keep else res.get("subject")
     db.update(
         "wrong_items",
         wid,
         {
+            **({"subject": subject} if subject else {}),
             "stem_text": res["stem_text"],
             "qtype": res["qtype"],
             "options": res.get("options") or [],
             "correct_answer": res.get("correct_answer") or "",
-            "knowledge_points": res.get("knowledge_points") or [],
+            "knowledge_points": w.get("knowledge_points") if keep else res.get("knowledge_points") or [],
             "handwritten_summary": res.get("handwritten_summary") or "",
             "error_tags": res.get("error_tags") or [],
             "error_analysis": res.get("error_analysis") or "",
@@ -209,6 +275,7 @@ def reanalyze_wrong_item(wid: int, body: dict = Body(default={})):
             "updated_at": db.now(),
         },
     )
+    kpgraph.sync_item(wid, cross=res.get("cross_subject_kps") or [], subject_known=bool(subject))
     return wrong_out(db.q1("SELECT * FROM wrong_items WHERE id=?", wid))
 
 

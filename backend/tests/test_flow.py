@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -73,6 +74,12 @@ def test_full_wrong_question_h5_pipeline(tmp_path: Path):
     # 4. 定时汇总触发器应自动对 pending 页面切题（不会重复切 direct_wrong 已切完的页）
     triggered = scheduler.check_due_cycles()
     assert triggered == 1
+    for _ in range(100):
+        job = client.get(f"/api/jobs?ref_type=cycle&ref_id={cyc['id']}").json()[0]
+        if job["status"] not in ("queued", "running"):
+            break
+        time.sleep(0.05)
+    assert job["status"] == "done"
 
     pages = client.get(f"/api/cycles/{cyc['id']}/pages").json()
     assert len(pages) == 2
