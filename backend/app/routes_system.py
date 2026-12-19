@@ -48,12 +48,18 @@ def health():
 
 @router.get("/system/info")
 def system_info():
+    s = load_settings()
+    ci = s.get("cloud_inbox") or {}
     return {
         "version": VERSION,
         "data_dir": str(DATA_DIR),
         "lan_enabled": LAN_ENABLED,
         "port": PORT,
         "lan_urls": [f"http://{ip}:{PORT}" for ip in lan_ips()] if LAN_ENABLED else [],
+        "public_base_url": (s.get("public_base_url") or "").strip().rstrip("/"),
+        "cloud_inbox_enabled": bool(ci.get("enabled")),
+        "cloud_inbox_configured": bool((ci.get("base_url") or "").strip() and (ci.get("sync_secret") or "").strip()),
+        "cloud_inbox_url": (ci.get("base_url") or "").strip().rstrip("/"),
     }
 
 
@@ -72,8 +78,13 @@ def put_settings(body: dict = Body(...)):
         "render_dpi",
         "weekly_schedule",
         "engines",
+        "public_base_url",
+        "cloud_inbox",
     }
-    return public_settings(save_settings({k: v for k, v in body.items() if k in allowed}))
+    try:
+        return public_settings(save_settings({k: v for k, v in body.items() if k in allowed}))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.get("/engines")

@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Camera, CheckCircle2, Clock, Sparkles, Trash2, Upload, UserCheck } from 'lucide-react';
+import { Camera, CheckCircle2, Clock, Trash2, Upload, UserCheck } from 'lucide-react';
 import { apiGet, toast, uploadWithProgress } from '../api/client';
 import { MascotBot, NeonDividerChip } from '../components/CartoonArt';
 import type { Cycle, RoleType, Student } from '../api/types';
@@ -10,6 +10,7 @@ interface SelectedFile {
   file: File;
   preview: string;
   isPdf: boolean;
+  compressed?: boolean;
 }
 
 interface H5Payload {
@@ -17,6 +18,8 @@ interface H5Payload {
   role_lock: string;
   class: { id: number; name: string; subject: string };
   cycle: Cycle;
+  locked_student?: { id: number; name: string } | null;
+  show_roster?: boolean;
   students: Student[];
   recent_uploads: Array<{
     id: number;
@@ -27,6 +30,52 @@ interface H5Payload {
     created_at: string;
     student_name?: string;
   }>;
+}
+
+async function compressImageFile(file: File): Promise<{ file: File; compressed: boolean; isPdf: boolean }> {
+  const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+  if (isPdf || !file.type.startsWith('image/') || file.size <= 700 * 1024) {
+    return { file, compressed: false, isPdf };
+  }
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      const url = URL.createObjectURL(file);
+      el.onload = () => {
+        URL.revokeObjectURL(url);
+        resolve(el);
+      };
+      el.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error('load failed'));
+      };
+      el.src = url;
+    });
+    const maxSide = 2000;
+    let w = img.naturalWidth || img.width;
+    let h = img.naturalHeight || img.height;
+    if (Math.max(w, h) > maxSide) {
+      const ratio = maxSide / Math.max(w, h);
+      w = Math.round(w * ratio);
+      h = Math.round(h * ratio);
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return { file, compressed: false, isPdf: false };
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+    if (!blob || blob.size >= file.size) {
+      return { file, compressed: false, isPdf: false };
+    }
+    const nextName = file.name.replace(/\.[^.]+$/, '') + '.jpg';
+    return { file: new File([blob], nextName, { type: 'image/jpeg' }), compressed: true, isPdf: false };
+  } catch {
+    return { file, compressed: false, isPdf: false };
+  }
 }
 
 const ROLE_OPTS: Array<{ id: RoleType; label: string; desc: string; badge: string }> = [
@@ -53,7 +102,7 @@ export function H5CollectPage() {
   // 若通过扫码 /h5/:token 访问
   const tokenQ = useQuery<H5Payload>({
     queryKey: ['h5-info', token],
-    queryFn: () => apiGet<H5Payload>(`/api/h5/${token}`, true),
+    queryFn: () => apiGet<H5Payload>(`/api/h5/${encodeURIComponent(token || '')}`, true),
     enabled: Boolean(token),
     retry: false,
   });
@@ -76,17 +125,33 @@ export function H5CollectPage() {
   });
 
   const students = token ? tokenQ.data?.students || [] : studentsQ.data || [];
+  const lockedStudent = token ? tokenQ.data?.locked_student || null : null;
+  const showRoster = token ? Boolean(tokenQ.data?.show_roster) && !lockedStudent && students.length > 0 : students.length > 0;
   const roleLocked = token && tokenQ.data?.role_lock && tokenQ.data.role_lock !== 'any' ? (tokenQ.data.role_lock as RoleType) : null;
   const activeRole = roleLocked || role;
 
-  const pickFiles = (fl: FileList | null) => {
-    if (!fl) return;
-    const added: SelectedFile[] = Array.from(fl).map((f) => ({
-      file: f,
-      isPdf: f.name.toLowerCase().endsWith('.pdf'),
-      preview: f.name.toLowerCase().endsWith('.pdf') ? '' : URL.createObjectURL(f),
-    }));
-    setFiles((prev) => [...prev, ...added]);
+  const pickFiles = async (fl: FileList | null) => {
+    if (!fl || fl.length === 0) return;
+    const raw = Array.from(fl);
+    if (files.length + raw.length > 12) {
+      toast('单次最多上传 12 个文件', 'err');
+      return;
+    }
+    const added: SelectedFile[] = [];
+    for (const f of raw) {
+      const res = await compressImageFile(f);
+      if (res.file.size > 15 * 1024 * 1024) {
+        toast(`文件「${f.name}」超过 15MB 上限，已跳过`, 'err');
+        continue;
+      }
+      added.push({
+        file: res.file,
+        isPdf: res.isPdf,
+        compressed: res.compressed,
+        preview: res.isPdf ? '' : URL.createObjectURL(res.file),
+      });
+    }
+    if (added.length > 0) setFiles((prev) => [...prev, ...added]);
   };
 
   const removeFile = (idx: number) => {
@@ -98,24 +163,35 @@ export function H5CollectPage() {
 
   const submitUpload = async () => {
     if (!activeCycle || files.length === 0) return;
+    const finalName = lockedStudent?.name || studentName.trim();
+    if (token && !lockedStudent && !studentId && !finalName) {
+      toast('请先选择或填写学生姓名', 'err');
+      return;
+    }
     const fd = new FormData();
     files.forEach((f) => fd.append('files', f.file));
-    if (studentId) fd.append('student_id', studentId);
-    if (studentName.trim()) fd.append('student_name', studentName.trim());
+    if (lockedStudent) {
+      fd.append('student_id', String(lockedStudent.id));
+      fd.append('student_name', lockedStudent.name);
+    } else {
+      if (studentId) fd.append('student_id', studentId);
+      if (studentName.trim()) fd.append('student_name', studentName.trim());
+    }
     fd.append('uploader_role', activeRole);
-    fd.append('uploader_name', studentName.trim() || activeRole);
+    fd.append('uploader_name', finalName || activeRole);
     fd.append('note', note.trim());
     fd.append('direct_wrong', String(directWrong));
 
-    const url = token ? `/api/h5/${token}/uploads` : `/api/cycles/${activeCycle.id}/uploads`;
+    const url = token ? `/api/h5/${encodeURIComponent(token)}/uploads` : `/api/cycles/${activeCycle.id}/uploads`;
     setProgress(0);
     try {
-      const res = await uploadWithProgress<{ pages: unknown[] }>(url, fd, (pct) => setProgress(pct));
-      setDoneCount((c) => c + (res.pages?.length || files.length));
+      const res = await uploadWithProgress<{ pages?: unknown[]; pages_count?: number }>(url, fd, (pct) => setProgress(pct));
+      const addedCnt = res.pages_count ?? res.pages?.length ?? files.length;
+      setDoneCount((c) => c + addedCnt);
       files.forEach((f) => f.preview && URL.revokeObjectURL(f.preview));
       setFiles([]);
       setNote('');
-      toast(`上传成功：新增 ${res.pages?.length || 1} 页`);
+      toast(`上传成功：新增 ${addedCnt} 页`);
       qc.invalidateQueries({ queryKey: ['h5-info', token] });
       qc.invalidateQueries({ queryKey: ['cycles'] });
       qc.invalidateQueries({ queryKey: ['cycle-pages', activeCycle.id] });
@@ -220,31 +296,49 @@ export function H5CollectPage() {
               })}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-              <select
-                value={studentId}
-                onChange={(e) => {
-                  setStudentId(e.target.value);
-                  if (e.target.value) setStudentName('');
-                }}
-                className="input"
-              >
-                <option value="">选择班级学生（或右侧手填）</option>
-                {students.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-              <input
-                value={studentName}
-                onChange={(e) => {
-                  setStudentName(e.target.value);
-                  if (e.target.value) setStudentId('');
-                }}
-                placeholder="或输入学生姓名（自动建档）"
-                className="input"
-              />
+            <div className="pt-1">
+              {lockedStudent ? (
+                <div className="rounded-xl bg-blue-50 border border-blue-200 px-3 py-2 text-xs font-bold text-brand">
+                  专属提交学生：{lockedStudent.name}
+                </div>
+              ) : showRoster ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <select
+                    value={studentId}
+                    onChange={(e) => {
+                      setStudentId(e.target.value);
+                      if (e.target.value) setStudentName('');
+                    }}
+                    className="input"
+                  >
+                    <option value="">选择班级学生（或右侧手填）</option>
+                    {students.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={studentName}
+                    onChange={(e) => {
+                      setStudentName(e.target.value);
+                      if (e.target.value) setStudentId('');
+                    }}
+                    placeholder="或输入学生姓名（自动建档）"
+                    className="input"
+                  />
+                </div>
+              ) : (
+                <input
+                  value={studentName}
+                  onChange={(e) => {
+                    setStudentName(e.target.value);
+                    setStudentId('');
+                  }}
+                  placeholder="请输入学生姓名（必填，不会展示其他同学信息）"
+                  className="input w-full"
+                />
+              )}
             </div>
           </div>
 
@@ -274,7 +368,6 @@ export function H5CollectPage() {
               ref={inputRef}
               type="file"
               accept="image/*,.pdf"
-              capture="environment"
               multiple
               className="hidden"
               onChange={(e) => {
@@ -290,10 +383,14 @@ export function H5CollectPage() {
               className="input"
             />
 
+            <div className="text-[11px] text-ink-muted">
+              大图会自动压缩上传，弱网/微信内也能快速提交。
+            </div>
+
             {doneCount > 0 && (
               <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs font-semibold text-emerald-800 flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
-                本次已成功提交 {doneCount} 页，到点后系统会自动汇总切题。
+                已收到 {doneCount} 页错题！老师整理后会生成专属举一反三练习。
               </div>
             )}
 
@@ -336,26 +433,10 @@ export function H5CollectPage() {
             )}
           </div>
 
-          {/* 3. 最近三端上传记录 */}
-          {tokenQ.data?.recent_uploads && tokenQ.data.recent_uploads.length > 0 && (
-            <div className="card p-4 space-y-2">
-              <div className="text-xs font-bold text-ink-secondary flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-brand" /> 本周期最近收集（{tokenQ.data.recent_uploads.length}）
-              </div>
-              <div className="space-y-1.5">
-                {tokenQ.data.recent_uploads.map((u) => (
-                  <div key={u.id} className="flex items-center justify-between text-xs bg-subtle rounded-lg px-2.5 py-2">
-                    <div className="min-w-0">
-                      <span className="font-bold text-ink-primary">{u.student_name || u.uploader_name}</span>
-                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-blue-50 text-brand text-[10px] font-semibold">
-                        {u.uploader_role === 'parent' ? '家长' : u.uploader_role === 'teacher' ? '老师' : '学生'}
-                      </span>
-                      {u.note && <div className="text-[11px] text-ink-muted truncate mt-0.5">{u.note}</div>}
-                    </div>
-                    <span className="text-[10px] text-ink-muted shrink-0 ml-2">{u.created_at.slice(5, 16).replace('T', ' ')}</span>
-                  </div>
-                ))}
-              </div>
+          {/* 隐私说明：不展示其他学生的提交记录 */}
+          {token && (
+            <div className="text-center text-[11px] text-ink-muted leading-relaxed px-2">
+              隐私保护：本页面仅用于提交错题，不会展示其他同学的信息或上传记录。
             </div>
           )}
         </>

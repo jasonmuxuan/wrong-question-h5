@@ -41,6 +41,15 @@ DEFAULT_SETTINGS: dict = {
     "queue_concurrency": 8,
     "render_dpi": 160,
     "custom_error_tags": [],
+    "public_base_url": "",
+    "cloud_inbox": {
+        "enabled": False,
+        "base_url": "",
+        "sync_secret": "",
+        "auto_pull": True,
+        "pull_interval_sec": 120,
+        "default_show_roster": False,
+    },
     "weekly_schedule": {
         "enabled": True,
         "weekday": 4,  # 0=周一 ... 4=周五
@@ -96,7 +105,7 @@ DEFAULT_SETTINGS: dict = {
 }
 
 _lock = threading.Lock()
-_SECRET_KEYS = ("api_key", "api_token")
+_SECRET_KEYS = ("api_key", "api_token", "sync_secret")
 
 
 def _merge(base: dict, patch: dict) -> dict:
@@ -138,6 +147,12 @@ def _apply_env_defaults(s: dict) -> dict:
     mc = e.setdefault("mineru_cloud", {})
     if not mc.get("api_token") and (os.environ.get("WQH_MINERU_API_TOKEN") or "").strip():
         mc["api_token"] = os.environ["WQH_MINERU_API_TOKEN"].strip()
+
+    ci = s.setdefault("cloud_inbox", {})
+    if not ci.get("base_url") and (os.environ.get("WQH_CLOUD_INBOX_URL") or "").strip():
+        ci["base_url"] = os.environ["WQH_CLOUD_INBOX_URL"].strip().rstrip("/")
+    if not ci.get("sync_secret") and (os.environ.get("WQH_CLOUD_INBOX_SECRET") or "").strip():
+        ci["sync_secret"] = os.environ["WQH_CLOUD_INBOX_SECRET"].strip()
     return s
 
 
@@ -151,6 +166,16 @@ def load_settings() -> dict:
         return _apply_env_defaults(copy.deepcopy(DEFAULT_SETTINGS))
 
 
+def _sanitize_http_url(raw: str) -> str:
+    val = (raw or "").strip().rstrip("/")
+    if not val:
+        return ""
+    low = val.lower()
+    if not (low.startswith("http://") or low.startswith("https://")):
+        raise ValueError(f"URL 必须以 http:// 或 https:// 开头：{val}")
+    return val
+
+
 def save_settings(patch: dict) -> dict:
     cur = load_settings()
     patch_copy = copy.deepcopy(patch)
@@ -162,6 +187,17 @@ def save_settings(patch: dict) -> dict:
                         conf.pop(sk)
                     elif conf[sk] is None:
                         conf[sk] = ""
+    ci = patch_copy.get("cloud_inbox")
+    if isinstance(ci, dict):
+        if "sync_secret" in ci:
+            if ci["sync_secret"] == "":
+                ci.pop("sync_secret")
+            elif ci["sync_secret"] is None:
+                ci["sync_secret"] = ""
+        if "base_url" in ci and isinstance(ci["base_url"], str):
+            ci["base_url"] = _sanitize_http_url(ci["base_url"])
+    if "public_base_url" in patch_copy and isinstance(patch_copy["public_base_url"], str):
+        patch_copy["public_base_url"] = _sanitize_http_url(patch_copy["public_base_url"])
     new = _merge(cur, patch_copy)
     with _lock:
         SETTINGS_PATH.write_text(json.dumps(new, ensure_ascii=False, indent=2), "utf-8")
@@ -188,4 +224,9 @@ def public_settings(s: dict | None = None) -> dict:
                 val = conf.pop(sk)
                 conf[f"{sk}_set"] = bool(val)
                 conf[f"{sk}_masked"] = mask(val)
+    ci = s.get("cloud_inbox")
+    if isinstance(ci, dict) and "sync_secret" in ci:
+        val = ci.pop("sync_secret")
+        ci["sync_secret_set"] = bool(val)
+        ci["sync_secret_masked"] = mask(val)
     return s

@@ -447,6 +447,12 @@ MIGRATIONS = [
     ("pages", "match_status", "TEXT DEFAULT ''"),
     ("pages", "match_reason", "TEXT DEFAULT ''"),
     ("wrong_items", "page_id", "INTEGER"),
+    ("collect_links", "student_id", "INTEGER"),
+    ("collect_links", "student_name", "TEXT DEFAULT ''"),
+    ("collect_links", "show_roster", "INTEGER DEFAULT 0"),
+    ("collect_links", "is_cloud", "INTEGER DEFAULT 0"),
+    ("collect_links", "cloud_url", "TEXT DEFAULT ''"),
+    ("uploads", "external_id", "TEXT DEFAULT ''"),
 ]
 
 
@@ -457,6 +463,7 @@ def init() -> None:
         if col not in cols:
             conn().execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
     conn().execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_students_no ON students(class_id, student_no) WHERE student_no!=''")
+    conn().execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_uploads_ext ON uploads(external_id) WHERE external_id!=''")
     conn().execute(
         "UPDATE wrong_items SET page_id=(SELECT page_id FROM question_cuts c WHERE c.id=wrong_items.cut_id) "
         "WHERE page_id IS NULL AND cut_id IS NOT NULL"

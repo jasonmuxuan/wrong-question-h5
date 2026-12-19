@@ -5,7 +5,7 @@ import logging
 import threading
 from datetime import datetime
 
-from . import db, jobs
+from . import cloud_sync, db, jobs
 from .config import load_settings, save_settings
 from .routes_collect import queue_cut
 
@@ -68,6 +68,10 @@ def start_scheduler() -> None:
                 check_due_cycles()
             except Exception:  # noqa: BLE001
                 _log.exception("scheduler loop error")
+            try:
+                cloud_sync.maybe_auto_pull()
+            except Exception:  # noqa: BLE001
+                _log.exception("cloud inbox auto pull error")
 
     t = threading.Thread(target=_loop, name="wqh-scheduler", daemon=True)
     t.start()

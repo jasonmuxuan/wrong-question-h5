@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, CheckCircle2, Clock, Copy, Cpu, Link2, Plug, RefreshCw, Save, Sparkles, Terminal, Wifi, Zap } from 'lucide-react';
+import { Check, CheckCircle2, Clock, Cloud, Copy, Cpu, ExternalLink, Link2, Plug, RefreshCw, Save, Sparkles, Terminal, Wifi, Zap } from 'lucide-react';
 import { apiGet, apiPost, apiPut, toast } from '../api/client';
 import { AutoTextarea } from '../components/AutoTextarea';
 import type { EngineInfo } from '../api/types';
@@ -48,6 +48,16 @@ interface SettingsData {
     weekday: number;
     time: string;
     auto_cut: boolean;
+  };
+  public_base_url?: string;
+  cloud_inbox?: {
+    enabled: boolean;
+    base_url: string;
+    sync_secret_set?: boolean;
+    sync_secret_masked?: string;
+    auto_pull: boolean;
+    pull_interval_sec: number;
+    default_show_roster: boolean;
   };
   engines: {
     tiku_agent: { command: string; agent_dir: string; model: string; effort: string; timeout: number };
@@ -104,6 +114,15 @@ export function SettingsPage() {
   const [mineruToken, setMineruToken] = useState('');
   const [geminiKey, setGeminiKey] = useState('');
   const [openaiKey, setOpenaiKey] = useState('');
+  const [cloudSecret, setCloudSecret] = useState('');
+  const [cloudShareCode, setCloudShareCode] = useState('');
+  const [cloudApplying, setCloudApplying] = useState(false);
+  const [inviteName, setInviteName] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
+  const [inviteRedeeming, setInviteRedeeming] = useState(false);
+  const [cloudTesting, setCloudTesting] = useState(false);
+  const [cloudPulling, setCloudPulling] = useState(false);
+  const [cloudTestRes, setCloudTestRes] = useState<{ ok: boolean; message: string } | null>(null);
   const [testingName, setTestingName] = useState<string>('');
   const [discovering, setDiscovering] = useState(false);
   const [rawSnippet, setRawSnippet] = useState('');
@@ -131,6 +150,15 @@ export function SettingsPage() {
       default_parse_engine: form.default_parse_engine,
       match_threshold: Number(form.match_threshold),
       weekly_schedule: form.weekly_schedule,
+      public_base_url: form.public_base_url || '',
+      cloud_inbox: {
+        enabled: Boolean(form.cloud_inbox?.enabled),
+        base_url: form.cloud_inbox?.base_url || '',
+        auto_pull: form.cloud_inbox?.auto_pull ?? true,
+        pull_interval_sec: Number(form.cloud_inbox?.pull_interval_sec || 120),
+        default_show_roster: Boolean(form.cloud_inbox?.default_show_roster),
+        ...(cloudSecret ? { sync_secret: cloudSecret } : {}),
+      },
       engines: {
         tiku_agent: form.engines.tiku_agent,
         codex_cli: form.engines.codex_cli,
@@ -156,9 +184,11 @@ export function SettingsPage() {
     setMineruToken('');
     setGeminiKey('');
     setOpenaiKey('');
+    setCloudSecret('');
     toast('引擎与定时规则已保存');
     qc.invalidateQueries({ queryKey: ['settings'] });
     qc.invalidateQueries({ queryKey: ['engines'] });
+    qc.invalidateQueries({ queryKey: ['system-info'] });
   };
 
   const handleAutoConnectLocal = async (setDefault?: 'codex_cli' | 'antigravity_cli' | 'tiku_agent' | 'ollama') => {
@@ -421,12 +451,28 @@ export function SettingsPage() {
         />
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-[11px] text-cyan-100/75">
-            {quickResult
-              ? `已识别：${quickResult.detected.engine} ｜ ${quickResult.detected.base_url} ｜ Key: ${quickResult.detected.key_masked}${
-                  quickResult.models.length ? ` ｜ 拉取到 ${quickResult.models.length} 个模型` : ''
-                }`
-              : '支持智谱(免费)/硅基流动/阿里云/OpenAI/Gemini/Ollama/MinerU/分享口令(WQHCFG:...)'}
+          <div className="text-[11px] text-cyan-100/75 flex flex-wrap items-center gap-2">
+            <span>
+              {quickResult
+                ? `已识别：${quickResult.detected.engine} ｜ ${quickResult.detected.base_url} ｜ Key: ${quickResult.detected.key_masked}${
+                    quickResult.models.length ? ` ｜ 拉取到 ${quickResult.models.length} 个模型` : ''
+                  }`
+                : '支持智谱(免费)/硅基流动/阿里云/OpenAI/Gemini/Ollama/MinerU/分享口令(WQHCFG:...)'}
+            </span>
+            {(() => {
+              const activePresetObj = (presetsQ.data?.presets || []).find((p) => p.id === selectedPreset);
+              if (!activePresetObj?.apply_url) return null;
+              return (
+                <a
+                  href={activePresetObj.apply_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-cyan-400/20 hover:bg-cyan-400/30 border border-cyan-300/40 text-cyan-100 font-semibold transition"
+                >
+                  前往 {activePresetObj.name} 官网获取 Token <ExternalLink className="w-3 h-3" />
+                </a>
+              );
+            })()}
           </div>
           <div className="flex flex-wrap gap-2">
             <button
@@ -863,18 +909,48 @@ export function SettingsPage() {
 
       {/* MinerU Cloud */}
       <div className="card p-4 space-y-2.5">
-        <div className="flex items-center justify-between">
-          <div className="text-sm font-bold">MinerU 云端 API (v4)</div>
-          <button onClick={() => runTest('mineru_cloud')} className="btn btn-soft text-xs py-1 px-2.5">
-            <Wifi className="w-3.5 h-3.5" /> 测试连通
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="text-sm font-bold">MinerU 云端 API (v4)</div>
+              {form.engines.mineru_cloud.api_token_set && (
+                <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[11px] font-semibold">
+                  已配置 ({form.engines.mineru_cloud.api_token_masked})
+                </span>
+              )}
+            </div>
+            <div className="text-xs text-ink-muted flex flex-wrap items-center gap-1.5">
+              <span>在 MinerU 官网 API 管理页创建并复制 Token：</span>
+              <a
+                href="https://mineru.net/apiManage/token"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-brand hover:underline font-semibold"
+              >
+                https://mineru.net/apiManage/token <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <a
+              href="https://mineru.net/apiManage/token"
+              target="_blank"
+              rel="noreferrer"
+              className="btn btn-outline text-xs py-1 px-2.5"
+            >
+              <ExternalLink className="w-3.5 h-3.5" /> 前往 MinerU 官网
+            </a>
+            <button onClick={() => runTest('mineru_cloud')} className="btn btn-soft text-xs py-1 px-2.5">
+              <Wifi className="w-3.5 h-3.5" /> 测试连通
+            </button>
+          </div>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <input
             type="password"
             value={mineruToken}
             onChange={(e) => setMineruToken(e.target.value)}
-            placeholder={form.engines.mineru_cloud.api_token_set ? `已配置 (${form.engines.mineru_cloud.api_token_masked})` : '输入 MinerU Bearer Token'}
+            placeholder={form.engines.mineru_cloud.api_token_set ? `已配置 (${form.engines.mineru_cloud.api_token_masked})，留空保持不变` : '输入 MinerU Bearer Token'}
             className="input text-xs"
           />
           <select
@@ -1076,6 +1152,263 @@ export function SettingsPage() {
           />
         </div>
         {testResult.gemini_api && <TestBadge res={testResult.gemini_api} />}
+      </div>
+
+      {/* 云端家长收集箱（方案 B · 外网 24h 收图与本机同步） */}
+      <div className="card p-4 space-y-3 border-2 border-cyan-200/80 bg-gradient-to-br from-white via-white to-cyan-50/40">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-sm font-extrabold flex items-center gap-1.5 text-slate-900">
+              <Cloud className="w-4 h-4 text-cyan-600" /> 云端家长收集箱（24h 外网收图 · 方案 B）
+              {form.cloud_inbox?.enabled && form.cloud_inbox?.base_url && form.cloud_inbox?.sync_secret_set && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800">
+                  已配置
+                </span>
+              )}
+            </div>
+            <div className="text-[11px] text-ink-muted mt-0.5">
+              本机关机时家长也能通过云端 HTTPS 链接交错题；部署包位于项目 <code className="px-1 rounded bg-slate-100">wrong-question-h5/云端收集箱/</code>。
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={cloudTesting}
+              onClick={async () => {
+                setCloudTesting(true);
+                try {
+                  const res = await apiPost<{ ok: boolean; message: string }>('/api/cloud-inbox/test', {
+                    base_url: form.cloud_inbox?.base_url || '',
+                    sync_secret: cloudSecret || undefined,
+                  });
+                  setCloudTestRes(res);
+                } finally {
+                  setCloudTesting(false);
+                }
+              }}
+              className="btn btn-soft text-xs py-1 px-2.5"
+            >
+              <Wifi className="w-3.5 h-3.5" /> {cloudTesting ? '检测中…' : '测试连通'}
+            </button>
+            <button
+              type="button"
+              disabled={cloudPulling}
+              onClick={async () => {
+                setCloudPulling(true);
+                try {
+                  const res = await apiPost<{ ok: boolean; message: string }>('/api/cloud-inbox/pull', {});
+                  setCloudTestRes({ ok: res.ok, message: res.message });
+                  toast(res.message, res.ok ? 'ok' : 'err');
+                  qc.invalidateQueries({ queryKey: ['cycles'] });
+                } finally {
+                  setCloudPulling(false);
+                }
+              }}
+              className="btn btn-outline text-xs py-1 px-2.5 bg-white"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${cloudPulling ? 'animate-spin' : ''}`} />
+              {cloudPulling ? '拉取中…' : '立即拉取'}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-4 text-xs">
+          <label className="flex items-center gap-2 font-semibold cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={Boolean(form.cloud_inbox?.enabled)}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  cloud_inbox: {
+                    enabled: e.target.checked,
+                    base_url: form.cloud_inbox?.base_url || '',
+                    sync_secret_set: form.cloud_inbox?.sync_secret_set,
+                    sync_secret_masked: form.cloud_inbox?.sync_secret_masked,
+                    auto_pull: form.cloud_inbox?.auto_pull ?? true,
+                    pull_interval_sec: form.cloud_inbox?.pull_interval_sec || 120,
+                    default_show_roster: Boolean(form.cloud_inbox?.default_show_roster),
+                  },
+                })
+              }
+            />
+            启用云端家长收集箱
+          </label>
+          <label className="flex items-center gap-2 font-semibold cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={form.cloud_inbox?.auto_pull ?? true}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  cloud_inbox: {
+                    enabled: Boolean(form.cloud_inbox?.enabled),
+                    base_url: form.cloud_inbox?.base_url || '',
+                    sync_secret_set: form.cloud_inbox?.sync_secret_set,
+                    sync_secret_masked: form.cloud_inbox?.sync_secret_masked,
+                    auto_pull: e.target.checked,
+                    pull_interval_sec: form.cloud_inbox?.pull_interval_sec || 120,
+                    default_show_roster: Boolean(form.cloud_inbox?.default_show_roster),
+                  },
+                })
+              }
+            />
+            后台自动拉取新提交
+          </label>
+          <label className="flex items-center gap-2 text-ink-secondary cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={Boolean(form.cloud_inbox?.default_show_roster)}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  cloud_inbox: {
+                    enabled: Boolean(form.cloud_inbox?.enabled),
+                    base_url: form.cloud_inbox?.base_url || '',
+                    sync_secret_set: form.cloud_inbox?.sync_secret_set,
+                    sync_secret_masked: form.cloud_inbox?.sync_secret_masked,
+                    auto_pull: form.cloud_inbox?.auto_pull ?? true,
+                    pull_interval_sec: form.cloud_inbox?.pull_interval_sec || 120,
+                    default_show_roster: e.target.checked,
+                  },
+                })
+              }
+            />
+            新建链接默认展示班级花名册（默认关，保护隐私）
+          </label>
+        </div>
+
+        {/* 新老师自助开通（姓名 + 邀请码 -> 自动分配专属密钥并直连） */}
+        <div className="rounded-xl bg-white border border-cyan-300/80 p-3 space-y-2">
+          <div className="text-xs font-bold text-slate-800">
+            新老师自助开通（无需配置服务器或复制密钥，默认接入 <code className="px-1 rounded bg-slate-100">{form.cloud_inbox?.base_url || 'https://cuoti.opopai.com'}</code>）
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              value={inviteName}
+              onChange={(e) => setInviteName(e.target.value)}
+              placeholder="老师姓名（如：张老师）"
+              className="input text-xs w-40"
+            />
+            <input
+              value={inviteCode}
+              onChange={(e) => setInviteCode(e.target.value.toUpperCase())}
+              placeholder="邀请码（如：WQH-XXXX-XXXX）"
+              className="input text-xs flex-1 min-w-[180px] font-mono uppercase"
+            />
+            <button
+              type="button"
+              disabled={inviteRedeeming || !inviteName.trim() || !inviteCode.trim()}
+              onClick={async () => {
+                setInviteRedeeming(true);
+                try {
+                  const res = await apiPost<{ ok: boolean; message: string; settings: SettingsData }>(
+                    '/api/cloud-inbox/register-invite',
+                    {
+                      name: inviteName.trim(),
+                      invite_code: inviteCode.trim(),
+                      base_url: form.cloud_inbox?.base_url || 'https://cuoti.opopai.com',
+                    },
+                  );
+                  setForm(res.settings);
+                  setInviteName('');
+                  setInviteCode('');
+                  setCloudSecret('');
+                  setCloudTestRes({ ok: true, message: res.message });
+                  toast(res.message);
+                  qc.invalidateQueries({ queryKey: ['settings'] });
+                  qc.invalidateQueries({ queryKey: ['system-info'] });
+                } finally {
+                  setInviteRedeeming(false);
+                }
+              }}
+              className="btn btn-primary text-xs py-1.5 px-3.5 shrink-0"
+            >
+              {inviteRedeeming ? '开通中…' : '立即开通并直连'}
+            </button>
+          </div>
+        </div>
+
+        <details className="text-xs">
+          <summary className="cursor-pointer text-ink-muted hover:text-ink-primary font-semibold select-none">
+            高级 / 已有密钥或 WQHINBOX 接入码手动配置
+          </summary>
+          <div className="space-y-2.5 pt-2.5">
+            <div className="flex flex-wrap items-center gap-2 rounded-xl bg-white/80 border border-cyan-200 p-2.5">
+              <input
+                value={cloudShareCode}
+                onChange={(e) => setCloudShareCode(e.target.value)}
+                placeholder="粘贴管理员发来的一键接入码（WQHINBOX:...）"
+                className="input text-xs flex-1 min-w-[220px]"
+              />
+              <button
+                type="button"
+                disabled={cloudApplying || !cloudShareCode.trim()}
+                onClick={async () => {
+                  setCloudApplying(true);
+                  try {
+                    const res = await apiPost<{ ok: boolean; message: string; settings: SettingsData }>(
+                      '/api/cloud-inbox/apply-code',
+                      { code: cloudShareCode.trim() },
+                    );
+                    setForm(res.settings);
+                    setCloudShareCode('');
+                    setCloudSecret('');
+                    setCloudTestRes({ ok: true, message: res.message });
+                    toast(res.message);
+                    qc.invalidateQueries({ queryKey: ['settings'] });
+                    qc.invalidateQueries({ queryKey: ['system-info'] });
+                  } finally {
+                    setCloudApplying(false);
+                  }
+                }}
+                className="btn btn-soft text-xs py-1.5 px-3 shrink-0"
+              >
+                {cloudApplying ? '接入中…' : '接入码连接'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <input
+                value={form.cloud_inbox?.base_url || ''}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    cloud_inbox: {
+                      enabled: Boolean(form.cloud_inbox?.enabled),
+                      base_url: e.target.value,
+                      sync_secret_set: form.cloud_inbox?.sync_secret_set,
+                      sync_secret_masked: form.cloud_inbox?.sync_secret_masked,
+                      auto_pull: form.cloud_inbox?.auto_pull ?? true,
+                      pull_interval_sec: form.cloud_inbox?.pull_interval_sec || 120,
+                      default_show_roster: Boolean(form.cloud_inbox?.default_show_roster),
+                    },
+                  })
+                }
+                placeholder="云端收集箱地址（如 https://cuoti.opopai.com）"
+                className="input text-xs sm:col-span-1"
+              />
+              <input
+                type="password"
+                value={cloudSecret}
+                onChange={(e) => setCloudSecret(e.target.value)}
+                placeholder={
+                  form.cloud_inbox?.sync_secret_set
+                    ? `已配置 (${form.cloud_inbox.sync_secret_masked})，留空不变`
+                    : '同步密钥 SYNC_SECRET'
+                }
+                className="input text-xs sm:col-span-1"
+              />
+              <input
+                value={form.public_base_url || ''}
+                onChange={(e) => setForm({ ...form, public_base_url: e.target.value })}
+                placeholder="对外显示链接前缀（留空同云端地址）"
+                className="input text-xs sm:col-span-1"
+              />
+            </div>
+          </div>
+        </details>
+        {cloudTestRes && <TestBadge res={cloudTestRes} />}
       </div>
 
       {/* MCP 数据接入（WorkBuddy / 外部 AI 客户端） */}

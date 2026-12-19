@@ -3,7 +3,10 @@ import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { QRCodeSVG } from 'qrcode.react';
 import {
+  Check,
   CheckSquare,
+  Cloud,
+  Copy,
   Crop,
   Edit3,
   FileCode2,
@@ -78,6 +81,16 @@ export function CycleWorkspacePage() {
   const [cutEngine, setCutEngine] = useState<string>('');
   const [parseEngine, setParseEngine] = useState<string>('');
   const [qrOpen, setQrOpen] = useState(false);
+  const [linkRole, setLinkRole] = useState<'any' | 'parent'>('parent');
+  const [linkStudentId, setLinkStudentId] = useState<string>('');
+  const [linkShowRoster, setLinkShowRoster] = useState(false);
+  const [linkDays, setLinkDays] = useState<number>(30);
+  const [creatingLink, setCreatingLink] = useState(false);
+  const [pullingCloud, setPullingCloud] = useState(false);
+  const [copiedLinkId, setCopiedLinkId] = useState<number | null>(null);
+  const [quickInviteName, setQuickInviteName] = useState('');
+  const [quickInviteCode, setQuickInviteCode] = useState('');
+  const [quickRedeeming, setQuickRedeeming] = useState(false);
   const [newClassOpen, setNewClassOpen] = useState(false);
   const [className, setClassName] = useState('');
   const [subject, setSubject] = useState('数学');
@@ -102,12 +115,25 @@ export function CycleWorkspacePage() {
     queryKey: ['dictionaries'],
     queryFn: () => apiGet('/api/dictionaries'),
   });
-  const sysQ = useQuery<{ lan_urls: string[]; port: number }>({
+  const sysQ = useQuery<{
+    lan_urls: string[];
+    port: number;
+    public_base_url?: string;
+    cloud_inbox_enabled?: boolean;
+    cloud_inbox_configured?: boolean;
+    cloud_inbox_url?: string;
+  }>({
     queryKey: ['system-info'],
     queryFn: () => apiGet('/api/system/info'),
   });
 
   const activeCycle = cyclesQ.data?.find((c) => c.id === selectedCycleId) || cyclesQ.data?.[0];
+
+  const classStudentsQ = useQuery<Array<{ id: number; name: string; student_no?: string }>>({
+    queryKey: ['students', activeCycle?.class_id],
+    queryFn: () => apiGet(`/api/students?class_id=${activeCycle!.class_id}`),
+    enabled: Boolean(activeCycle?.class_id) && qrOpen,
+  });
 
   const pagesQ = useQuery<CollectedPage[]>({
     queryKey: ['cycle-pages', activeCycle?.id],
@@ -328,11 +354,53 @@ export function CycleWorkspacePage() {
     }
   };
 
-  const handleCreateQrLink = async () => {
-    if (!activeCycle) return;
+  const cloudReady = Boolean(sysQ.data?.cloud_inbox_enabled && sysQ.data?.cloud_inbox_configured);
+
+  const handleCreateQrLink = async (pushToCloud: boolean) => {
+    if (!activeCycle || creatingLink) return;
+    setCreatingLink(true);
     setQrOpen(true);
-    await apiPost('/api/collect-links', { cycle_id: activeCycle.id, role: 'any' });
-    qc.invalidateQueries({ queryKey: ['collect-links', activeCycle.id] });
+    try {
+      const created = await apiPost<CollectLink>('/api/collect-links', {
+        cycle_id: activeCycle.id,
+        role: linkRole,
+        student_id: linkStudentId ? Number(linkStudentId) : null,
+        show_roster: linkStudentId ? false : linkShowRoster,
+        days: linkDays,
+        push_to_cloud: pushToCloud,
+      });
+      await qc.invalidateQueries({ queryKey: ['collect-links', activeCycle.id] });
+      toast(
+        created.is_cloud
+          ? `已生成云端 HTTPS 链接${created.student_name ? `（${created.student_name} 专属）` : ''}`
+          : `已生成采集链接${created.student_name ? `（${created.student_name} 专属）` : ''}`,
+      );
+    } finally {
+      setCreatingLink(false);
+    }
+  };
+
+  const handleCopyUrl = async (id: number, url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedLinkId(id);
+      toast('链接已复制，可直接发微信');
+      setTimeout(() => setCopiedLinkId((cur) => (cur === id ? null : cur)), 1800);
+    } catch {
+      toast('复制失败，请手动选中链接复制', 'err');
+    }
+  };
+
+  const handlePullCloud = async () => {
+    if (pullingCloud) return;
+    setPullingCloud(true);
+    try {
+      const res = await apiPost<{ ok: boolean; pulled: number; pages: number; message: string }>('/api/cloud-inbox/pull', {});
+      toast(res.message || '拉取完成', res.ok ? 'ok' : 'err');
+      refreshAll();
+    } finally {
+      setPullingCloud(false);
+    }
   };
 
   // 原图手动画框
@@ -367,7 +435,9 @@ export function CycleWorkspacePage() {
   };
 
   const baseHost =
-    sysQ.data?.lan_urls?.[0] || `${window.location.protocol}//${window.location.host}`;
+    sysQ.data?.public_base_url ||
+    sysQ.data?.lan_urls?.[0] ||
+    `${window.location.protocol}//${window.location.host}`;
 
   return (
     <div className="space-y-4">
@@ -410,6 +480,7 @@ export function CycleWorkspacePage() {
               onChange={(e) => {
                 setSelectedCycleId(Number(e.target.value));
                 setActivePageId(null);
+                setLinkStudentId('');
               }}
               className="input flex-1 min-w-[210px] max-w-sm font-semibold"
             >
@@ -421,8 +492,14 @@ export function CycleWorkspacePage() {
             </select>
 
             <button onClick={() => setQrOpen(true)} className="btn btn-outline text-xs">
-              <QrCode className="w-3.5 h-3.5 text-brand" /> 三端 H5 扫码采集码
+              <QrCode className="w-3.5 h-3.5 text-brand" /> 家长链接 / 二维码
             </button>
+            {cloudReady && (
+              <button disabled={pullingCloud} onClick={handlePullCloud} className="btn btn-soft text-xs">
+                <Cloud className={`w-3.5 h-3.5 ${pullingCloud ? 'animate-pulse' : ''}`} />
+                {pullingCloud ? '拉取中…' : '从云端拉取'}
+              </button>
+            )}
 
             <select
               value={cutEngine}
@@ -486,42 +563,229 @@ export function CycleWorkspacePage() {
         </div>
       )}
 
-      {/* 三端 H5 扫码链接弹窗 */}
+      {/* 三端 H5 扫码链接弹窗（支持云端 24h HTTPS、单学生专属与隐私保护） */}
       {qrOpen && activeCycle && (
         <div className="card p-4 border-brand/40 space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="text-sm font-bold">三端 H5 错题收集二维码（家长 / 学生 / 老师通用）</div>
-            <div className="flex gap-2">
-              <button onClick={handleCreateQrLink} className="btn btn-soft text-xs">
-                生成新链接
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-bold flex flex-wrap items-center gap-2">
+                家长端错题收集链接 / 二维码
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                    cloudReady ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'
+                  }`}
+                >
+                  {cloudReady ? '云端 24h 已连接' : '仅局域网（可到引擎定时配云端收集箱）'}
+                </span>
+              </div>
+              <div className="text-[11px] text-ink-muted mt-0.5">
+                默认不向家长展示全班名单与他人上传记录；推荐给单个家长发「专属学生链接」。
+              </div>
+            </div>
+            <button onClick={() => setQrOpen(false)} className="btn btn-outline text-xs">
+              关闭
+            </button>
+          </div>
+
+          {!cloudReady && (
+            <div className="rounded-xl bg-cyan-50/80 border border-cyan-200 p-3 flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-bold text-cyan-900 shrink-0">开通外网家长链接：</span>
+              <input
+                value={quickInviteName}
+                onChange={(e) => setQuickInviteName(e.target.value)}
+                placeholder="你的姓名（如 张老师）"
+                className="input py-1 text-xs bg-white w-36"
+              />
+              <input
+                value={quickInviteCode}
+                onChange={(e) => setQuickInviteCode(e.target.value.toUpperCase())}
+                placeholder="邀请码（WQH-XXXX-XXXX）"
+                className="input py-1 text-xs bg-white flex-1 min-w-[160px] font-mono uppercase"
+              />
+              <button
+                type="button"
+                disabled={quickRedeeming || !quickInviteName.trim() || !quickInviteCode.trim()}
+                onClick={async () => {
+                  setQuickRedeeming(true);
+                  try {
+                    const res = await apiPost<{ ok: boolean; message: string }>('/api/cloud-inbox/register-invite', {
+                      name: quickInviteName.trim(),
+                      invite_code: quickInviteCode.trim(),
+                    });
+                    setQuickInviteName('');
+                    setQuickInviteCode('');
+                    toast(res.message);
+                    qc.invalidateQueries({ queryKey: ['system-info'] });
+                    qc.invalidateQueries({ queryKey: ['settings'] });
+                  } finally {
+                    setQuickRedeeming(false);
+                  }
+                }}
+                className="btn btn-primary text-xs py-1 px-3 shrink-0"
+              >
+                {quickRedeeming ? '开通中…' : '立即开通'}
               </button>
-              <button onClick={() => setQrOpen(false)} className="btn btn-outline text-xs">
-                关闭
+            </div>
+          )}
+
+          <div className="rounded-xl bg-subtle/80 border border-border-light p-3 flex flex-wrap items-center gap-2 text-xs">
+            <select
+              value={linkRole}
+              onChange={(e) => setLinkRole(e.target.value as 'any' | 'parent')}
+              className="input w-auto py-1 text-xs bg-white"
+            >
+              <option value="parent">仅限家长端提交</option>
+              <option value="any">家长 / 学生 / 老师通用</option>
+            </select>
+            <select
+              value={linkStudentId}
+              onChange={(e) => setLinkStudentId(e.target.value)}
+              className="input w-auto py-1 text-xs bg-white max-w-[180px]"
+            >
+              <option value="">不限定学生（家长手填）</option>
+              {(classStudentsQ.data || []).map((st) => (
+                <option key={st.id} value={String(st.id)}>
+                  专属：{st.name}
+                </option>
+              ))}
+            </select>
+            <select
+              value={String(linkDays)}
+              onChange={(e) => setLinkDays(Number(e.target.value))}
+              className="input w-auto py-1 text-xs bg-white"
+            >
+              <option value="7">有效 7 天</option>
+              <option value="30">有效 30 天</option>
+              <option value="90">有效 90 天</option>
+            </select>
+            {!linkStudentId && (
+              <label className="flex items-center gap-1.5 text-[11px] text-ink-secondary cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={linkShowRoster}
+                  onChange={(e) => setLinkShowRoster(e.target.checked)}
+                  className="rounded border-slate-300"
+                />
+                允许下拉选全班名单
+              </label>
+            )}
+            <div className="flex flex-wrap gap-1.5 ml-auto">
+              {cloudReady && (
+                <button
+                  disabled={creatingLink}
+                  onClick={() => handleCreateQrLink(true)}
+                  className="btn btn-primary text-xs py-1.5 px-3"
+                >
+                  <Cloud className="w-3.5 h-3.5" /> {creatingLink ? '生成中…' : '生成云端 HTTPS 链接'}
+                </button>
+              )}
+              <button
+                disabled={creatingLink}
+                onClick={() => handleCreateQrLink(false)}
+                className="btn btn-soft text-xs py-1.5 px-3"
+              >
+                {cloudReady ? '仅生成本地链接' : '生成本地链接'}
               </button>
             </div>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {(linksQ.data || []).slice(0, 2).map((lk) => {
-              const url = `${baseHost}/h5/${lk.token}`;
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[380px] overflow-y-auto pr-1">
+            {(linksQ.data || []).map((lk) => {
+              const url = lk.cloud_url || `${baseHost}/h5/${lk.token}`;
+              const disabled = lk.active === false || lk.expired;
               return (
-                <div key={lk.id} className="flex items-center gap-4 p-3 rounded-xl border border-border-light bg-subtle">
+                <div
+                  key={lk.id}
+                  className={`flex items-start gap-3 p-3 rounded-xl border border-border-light bg-subtle ${
+                    disabled ? 'opacity-55' : ''
+                  }`}
+                >
                   <div className="bg-white p-2 rounded-lg border shrink-0">
-                    <QRCodeSVG value={url} size={96} />
+                    <QRCodeSVG value={url} size={88} />
                   </div>
-                  <div className="min-w-0 space-y-1">
-                    <div className="text-xs font-bold text-ink-primary">{lk.label}</div>
-                    <div className="text-[11px] text-ink-muted break-all">{url}</div>
-                    <div className="flex gap-2 pt-1">
-                      <a href={`/h5/${lk.token}`} target="_blank" rel="noreferrer" className="btn btn-soft text-xs py-1 px-2.5">
-                        打开 H5 页
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs font-bold text-ink-primary truncate">{lk.label}</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                          lk.is_cloud ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-700'
+                        }`}
+                      >
+                        {lk.is_cloud ? '云端 24h' : '本地局域网'}
+                      </span>
+                      {lk.student_name && (
+                        <span className="px-1.5 py-0.5 rounded bg-blue-100 text-brand text-[10px] font-bold">
+                          专属: {lk.student_name}
+                        </span>
+                      )}
+                      {disabled && (
+                        <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-bold">
+                          {lk.expired ? '已过期' : '已停用'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-ink-muted break-all select-all">{url}</div>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => handleCopyUrl(lk.id, url)}
+                        className="btn btn-primary text-[11px] py-1 px-2.5"
+                      >
+                        {copiedLinkId === lk.id ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        {copiedLinkId === lk.id ? '已复制' : '复制链接'}
+                      </button>
+                      <a href={url} target="_blank" rel="noreferrer" className="btn btn-soft text-[11px] py-1 px-2">
+                        打开
                       </a>
+                      {cloudReady && !lk.is_cloud && lk.active !== false && !lk.expired && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await apiPost(`/api/cloud-inbox/links/${lk.id}/push`, {});
+                            qc.invalidateQueries({ queryKey: ['collect-links', activeCycle.id] });
+                            toast('已推送到云端收集箱');
+                          }}
+                          className="btn btn-outline text-[11px] py-1 px-2"
+                        >
+                          <Cloud className="w-3 h-3" /> 推云端
+                        </button>
+                      )}
+                      {lk.active !== false && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const res = await apiPatch<{ warning?: string }>(`/api/collect-links/${lk.id}`, { active: false });
+                            qc.invalidateQueries({ queryKey: ['collect-links', activeCycle.id] });
+                            toast(res?.warning || '已停用该链接', res?.warning ? 'err' : 'ok');
+                          }}
+                          className="btn btn-outline text-[11px] py-1 px-2 text-rose-600 hover:border-rose-300"
+                        >
+                          停用
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        title="删除链接"
+                        onClick={async () => {
+                          const res = await apiDelete<{ ok: boolean; warning?: string }>(`/api/collect-links/${lk.id}`);
+                          qc.invalidateQueries({ queryKey: ['collect-links', activeCycle.id] });
+                          toast(res?.warning || '已删除链接', res?.warning ? 'err' : 'ok');
+                        }}
+                        className="p-1 rounded-lg text-ink-muted hover:text-rose-600 hover:bg-rose-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
                 </div>
               );
             })}
             {(!linksQ.data || linksQ.data.length === 0) && (
-              <div className="text-xs text-ink-muted">点击右上角「生成新链接」即可创建免登录 H5 采集码。</div>
+              <div className="text-xs text-ink-muted py-2">
+                {cloudReady
+                  ? '点击上方「生成云端 HTTPS 链接」即可发给家长 24 小时提交错题。'
+                  : '点击上方「生成本地链接」创建采集码；如需发微信给外网家长，请先到「引擎定时 → 云端家长收集箱」填入云端地址与密钥。'}
+              </div>
             )}
           </div>
         </div>

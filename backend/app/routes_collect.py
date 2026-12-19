@@ -4,11 +4,14 @@ from __future__ import annotations
 import secrets
 import shutil
 import tempfile
+import threading
+import time
+from collections import defaultdict, deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Body, File, Form, HTTPException, Request, UploadFile
 
 from . import db, jobs, pdfutil, students, telemetry, workqueue
 from .config import FILES_DIR, load_settings
@@ -205,30 +208,114 @@ def delete_cycle(cyc_id: int):
     for kind in ("cut_pages", "structure_wrong", "read_names"):
         if j := workqueue.open_job(kind, cyc_id):
             workqueue.cancel(j["id"])
+    # 删周期前同步吊销关联的云端收集链接，避免孤儿链接继续收图
+    cloud_links = db.q("SELECT token FROM collect_links WHERE cycle_id=? AND is_cloud=1", cyc_id)
+    revoke_warnings: list[str] = []
+    if cloud_links:
+        from . import cloud_sync
+
+        for lk in cloud_links:
+            try:
+                cloud_sync.revoke_cloud_link(lk["token"])
+            except Exception as exc:  # noqa: BLE001
+                revoke_warnings.append(f"{lk['token'][:6]}…: {exc}")
     for t in ("wrong_items", "question_cuts", "pages", "uploads", "collect_links"):
         db.execute(f"DELETE FROM {t} WHERE cycle_id=?", cyc_id)
     db.execute("DELETE FROM cycles WHERE id=?", cyc_id)
     shutil.rmtree(FILES_DIR / "pages" / str(cyc_id), ignore_errors=True)
     shutil.rmtree(FILES_DIR / "cuts" / str(cyc_id), ignore_errors=True)
-    return {"ok": True}
+    return {"ok": True, **({"warnings": revoke_warnings} if revoke_warnings else {})}
+
+
+_H5_MAX_FILES = 12
+_H5_MAX_FILE_BYTES = 15 * 1024 * 1024
+_H5_RATE_LIMIT = 30
+_H5_RATE_WINDOW = 60.0
+_h5_hits: dict[str, deque[float]] = defaultdict(deque)
+_h5_rate_lock = threading.Lock()
+
+
+def _check_h5_rate(key: str) -> None:
+    now = time.monotonic()
+    with _h5_rate_lock:
+        if len(_h5_hits) > 2000:
+            stale_keys = [k for k, v in _h5_hits.items() if not v or now - v[-1] > _H5_RATE_WINDOW]
+            for sk in stale_keys:
+                _h5_hits.pop(sk, None)
+        dq = _h5_hits[key]
+        while dq and now - dq[0] > _H5_RATE_WINDOW:
+            dq.popleft()
+        if len(dq) >= _H5_RATE_LIMIT:
+            raise HTTPException(429, "提交过于频繁，请稍后再试")
+        dq.append(now)
+
+
+def _is_link_expired(expires_at: str | None) -> bool:
+    if not expires_at:
+        return False
+    try:
+        exp_dt = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+        now_dt = datetime.now(exp_dt.tzinfo) if exp_dt.tzinfo else datetime.now()
+        return exp_dt < now_dt
+    except ValueError:
+        return str(expires_at) < db.now()
+
+
+def _validate_collect_link(token: str) -> dict:
+    link = db.q1("SELECT * FROM collect_links WHERE token=? AND active=1", token)
+    if not link:
+        raise HTTPException(404, "采集链接无效或已停用")
+    if _is_link_expired(link.get("expires_at")):
+        raise HTTPException(410, "采集链接已过期")
+    return link
+
+
+def _link_out(lk: dict) -> dict:
+    return {
+        **lk,
+        "show_roster": bool(lk.get("show_roster")),
+        "is_cloud": bool(lk.get("is_cloud")),
+        "active": bool(lk.get("active", 1)),
+        "expired": _is_link_expired(lk.get("expires_at")),
+    }
 
 
 @router.get("/collect-links")
 def list_collect_links(cycle_id: int | None = None):
     if cycle_id:
-        return db.q("SELECT * FROM collect_links WHERE cycle_id=? ORDER BY id DESC", cycle_id)
-    return db.q("SELECT * FROM collect_links ORDER BY id DESC")
+        rows = db.q("SELECT * FROM collect_links WHERE cycle_id=? ORDER BY id DESC", cycle_id)
+    else:
+        rows = db.q("SELECT * FROM collect_links ORDER BY id DESC")
+    return [_link_out(r) for r in rows]
 
 
 @router.post("/collect-links")
 def create_collect_link(body: dict = Body(...)):
     cyc_id = int(body.get("cycle_id") or 0)
     cyc = _cycle(cyc_id)
+    cls = _cls(cyc["class_id"])
     role = str(body.get("role") or "any")
     if role not in ("parent", "student", "teacher", "any"):
         role = "any"
-    token = secrets.token_urlsafe(8)
-    exp = (datetime.now() + timedelta(days=int(body.get("days") or 30))).isoformat(timespec="seconds")
+    student_id_raw = body.get("student_id")
+    student_id = int(student_id_raw) if student_id_raw not in (None, "", 0, "0") else None
+    student_name = ""
+    if student_id:
+        st = db.q1("SELECT id, name, class_id FROM students WHERE id=?", student_id)
+        if not st or int(st["class_id"]) != int(cyc["class_id"]):
+            raise HTTPException(400, "指定学生不存在或不在当前班级")
+        student_name = st["name"]
+
+    settings = load_settings()
+    ci = settings.get("cloud_inbox") or {}
+    show_roster = int(bool(body.get("show_roster", ci.get("default_show_roster", False))))
+    if student_id:
+        show_roster = 0
+    days = max(1, min(365, int(body.get("days") or 30)))
+    token = secrets.token_urlsafe(12)
+    # 统一带本地时区偏移，避免 Docker UTC 容器比较过期时间偏差 8 小时
+    exp = (datetime.now().astimezone() + timedelta(days=days)).isoformat(timespec="seconds")
+    default_label = f"{student_name} 专属提交码" if student_name else f"{cyc['title']} 采集码"
     lid = db.insert(
         "collect_links",
         {
@@ -236,13 +323,81 @@ def create_collect_link(body: dict = Body(...)):
             "class_id": cyc["class_id"],
             "cycle_id": cyc_id,
             "role": role,
-            "label": str(body.get("label") or f"{cyc['title']} 采集码"),
+            "label": str(body.get("label") or default_label).strip()[:80],
+            "student_id": student_id,
+            "student_name": student_name,
+            "show_roster": show_roster,
+            "is_cloud": 0,
+            "cloud_url": "",
             "active": 1,
             "expires_at": exp,
             "created_at": db.now(),
         },
     )
-    return db.q1("SELECT * FROM collect_links WHERE id=?", lid)
+    lk = db.q1("SELECT * FROM collect_links WHERE id=?", lid)
+    if bool(body.get("push_to_cloud")):
+        from . import cloud_sync
+
+        try:
+            pushed = cloud_sync.push_link_to_cloud(lk, cyc, cls)
+            db.update("collect_links", lid, {"is_cloud": 1, "cloud_url": pushed["url"]})
+            lk = db.q1("SELECT * FROM collect_links WHERE id=?", lid)
+        except Exception as exc:
+            db.execute("DELETE FROM collect_links WHERE id=?", lid)
+            raise HTTPException(502, f"推送至云端收集箱失败：{exc}") from exc
+    return _link_out(lk)
+
+
+@router.patch("/collect-links/{lid}")
+def patch_collect_link(lid: int, body: dict = Body(...)):
+    lk = db.q1("SELECT * FROM collect_links WHERE id=?", lid)
+    if not lk:
+        raise HTTPException(404, "采集链接不存在")
+    patch: dict = {}
+    if "active" in body:
+        patch["active"] = int(bool(body["active"]))
+    if "label" in body:
+        patch["label"] = str(body["label"] or "").strip()[:80]
+    if "show_roster" in body and not lk.get("student_id"):
+        patch["show_roster"] = int(bool(body["show_roster"]))
+    if patch:
+        db.update("collect_links", lid, patch)
+    updated = db.q1("SELECT * FROM collect_links WHERE id=?", lid)
+    warning = ""
+    if updated.get("is_cloud") and ("active" in patch or "show_roster" in patch or "label" in patch):
+        from . import cloud_sync
+
+        try:
+            if not updated.get("active"):
+                cloud_sync.revoke_cloud_link(updated["token"])
+            else:
+                cyc = db.q1("SELECT * FROM cycles WHERE id=?", updated["cycle_id"])
+                cls = db.q1("SELECT * FROM classes WHERE id=?", updated["class_id"])
+                if cyc and cls:
+                    cloud_sync.push_link_to_cloud(updated, cyc, cls)
+        except Exception as exc:  # noqa: BLE001
+            warning = f"云端状态同步失败，请稍后重试：{exc}"
+    out = _link_out(updated)
+    if warning:
+        out["warning"] = warning
+    return out
+
+
+@router.delete("/collect-links/{lid}")
+def delete_collect_link(lid: int):
+    lk = db.q1("SELECT * FROM collect_links WHERE id=?", lid)
+    if not lk:
+        raise HTTPException(404, "采集链接不存在")
+    warning = ""
+    if lk.get("is_cloud"):
+        from . import cloud_sync
+
+        try:
+            cloud_sync.revoke_cloud_link(lk["token"])
+        except Exception as exc:  # noqa: BLE001
+            warning = f"云端链接吊销失败，请确认网络后在云端核查：{exc}"
+    db.execute("DELETE FROM collect_links WHERE id=?", lid)
+    return {"ok": True, **({"warning": warning} if warning else {})}
 
 
 # ───────────── 三端上传实现（图片 / PDF 拆页） ─────────────
@@ -256,6 +411,9 @@ def _ingest_files(
     uploader_name: str,
     note: str,
     direct_wrong: bool = False,
+    external_id: str = "",
+    file_external_ids: list[str] | None = None,
+    auto_create_student: bool = True,
 ) -> dict:
     if uploader_role not in ("parent", "student", "teacher"):
         uploader_role = "student"
@@ -263,7 +421,7 @@ def _ingest_files(
         same = db.q("SELECT id FROM students WHERE class_id=? AND name=?", cyc["class_id"], student_name.strip())
         if len(same) == 1:
             student_id = same[0]["id"]
-        elif not same:
+        elif not same and auto_create_student:
             student_id = db.insert(
                 "students",
                 {"name": student_name.strip(), "class_id": cyc["class_id"], "note": "H5上传自动建档", "created_at": db.now()},
@@ -272,7 +430,18 @@ def _ingest_files(
     dpi = int(load_settings().get("render_dpi", 160))
     created_pages = []
     skipped = []
-    for f in files:
+    errors = []
+    dedup_count = 0
+    for idx, f in enumerate(files):
+        f_ext_id = ""
+        if file_external_ids and idx < len(file_external_ids):
+            f_ext_id = file_external_ids[idx] or ""
+        elif external_id:
+            f_ext_id = f"{external_id}:{idx}"
+        if f_ext_id and db.q1("SELECT id FROM uploads WHERE external_id=?", f_ext_id):
+            dedup_count += 1
+            continue
+
         fname = f.filename or "upload.png"
         ext = Path(fname).suffix.lower()
         if ext not in pdfutil.IMAGE_EXT and ext != ".pdf":
@@ -291,7 +460,35 @@ def _ingest_files(
             tmp_path.unlink(missing_ok=True)
 
         kind = "pdf" if ext == ".pdf" else "image"
-        pcount = pdfutil.pdf_page_count(dst_raw) if kind == "pdf" else 1
+        try:
+            pcount = pdfutil.pdf_page_count(dst_raw) if kind == "pdf" else 1
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"name": fname, "reason": f"文件损坏或无法解析：{exc}"})
+            continue
+
+        # 先把所有页面渲染/规范化成功，再写 uploads 记录，避免坏图留下残缺行导致误 ACK
+        page_dir = FILES_DIR / "pages" / str(cyc["id"])
+        rendered_meta: list[tuple[int, Path, int, int]] = []
+        render_failed = False
+        tmp_rendered: list[Path] = []
+        for pno in range(1, pcount + 1):
+            pimg_tmp = page_dir / f"tmp_{sha[:12]}_{secrets.token_hex(4)}_p{pno}.png"
+            try:
+                if kind == "pdf":
+                    w, h = pdfutil.render_pdf_page(dst_raw, pno - 1, pimg_tmp, dpi=dpi)
+                else:
+                    w, h = pdfutil.normalize_image(dst_raw, pimg_tmp)
+                tmp_rendered.append(pimg_tmp)
+                rendered_meta.append((pno, pimg_tmp, w, h))
+            except Exception as exc:  # noqa: BLE001
+                render_failed = True
+                errors.append({"name": fname, "reason": f"第 {pno} 页渲染失败：{exc}"})
+                break
+        if render_failed or not rendered_meta:
+            for tp in tmp_rendered:
+                tp.unlink(missing_ok=True)
+            continue
+
         uid = db.insert(
             "uploads",
             {
@@ -305,19 +502,16 @@ def _ingest_files(
                 "rel_path": pdfutil.rel(dst_raw),
                 "sha256": sha,
                 "kind": kind,
-                "page_count": pcount,
+                "page_count": len(rendered_meta),
                 "status": "split",
+                "external_id": f_ext_id,
                 "created_at": db.now(),
             },
         )
 
-        page_dir = FILES_DIR / "pages" / str(cyc["id"])
-        for pno in range(1, pcount + 1):
+        for pno, pimg_tmp, w, h in rendered_meta:
             pimg = page_dir / f"u{uid}_p{pno}.png"
-            if kind == "pdf":
-                w, h = pdfutil.render_pdf_page(dst_raw, pno - 1, pimg, dpi=dpi)
-            else:
-                w, h = pdfutil.normalize_image(dst_raw, pimg)
+            pimg_tmp.replace(pimg)
             pid = db.insert(
                 "pages",
                 {
@@ -357,7 +551,12 @@ def _ingest_files(
                     },
                 )
             created_pages.append(page_out(_page(pid)))
-    return {"pages": created_pages, "skipped": skipped}
+    return {
+        "pages": created_pages,
+        "skipped": skipped,
+        "errors": errors,
+        "deduplicated": dedup_count > 0 and len(created_pages) == 0 and len(errors) == 0,
+    }
 
 
 def h5_roster(class_id: int) -> list[dict]:
@@ -368,33 +567,45 @@ def h5_roster(class_id: int) -> list[dict]:
 
 
 @router.get("/h5/{token}")
-def h5_info(token: str):
-    link = db.q1("SELECT * FROM collect_links WHERE token=? AND active=1", token)
-    if not link:
-        raise HTTPException(404, "采集链接无效或已停用")
-    if link.get("expires_at") and link["expires_at"] < db.now():
-        raise HTTPException(410, "采集链接已过期")
+def h5_info(token: str, request: Request):
+    client_ip = request.client.host if request.client else "unknown"
+    _check_h5_rate(f"info:{client_ip}")
+    link = _validate_collect_link(token)
     cyc = _cycle(link["cycle_id"])
     cls = _cls(link["class_id"])
-    roster = h5_roster(cls["id"])
-    recent = db.q(
-        "SELECT u.id, u.uploader_role, u.uploader_name, u.note, u.original_name, u.created_at, s.name student_name "
-        "FROM uploads u LEFT JOIN students s ON s.id=u.student_id WHERE u.cycle_id=? ORDER BY u.id DESC LIMIT 12",
-        cyc["id"],
-    )
+    locked_student = None
+    if link.get("student_id"):
+        st = db.q1("SELECT id, name FROM students WHERE id=?", link["student_id"])
+        locked_student = {"id": st["id"], "name": st["name"]} if st else {"id": link["student_id"], "name": link.get("student_name") or ""}
+        roster: list[dict] = []
+    elif link.get("show_roster"):
+        roster = h5_roster(cls["id"])
+    else:
+        roster = []
     return {
         "token": token,
         "role_lock": link["role"],
-        "class": cls,
-        "cycle": cycle_out(cyc),
+        "class": {"id": cls["id"], "name": cls["name"], "subject": cls.get("subject", "")},
+        "cycle": {
+            "id": cyc["id"],
+            "title": cyc["title"],
+            "class_name": cls["name"],
+            "subject": cyc.get("subject", ""),
+            "start_date": cyc.get("start_date", ""),
+            "end_date": cyc.get("end_date", ""),
+            "trigger_at": cyc.get("trigger_at", ""),
+        },
+        "locked_student": locked_student,
+        "show_roster": bool(link.get("show_roster")) and not locked_student,
         "students": roster,
-        "recent_uploads": recent,
+        "recent_uploads": [],
     }
 
 
 @router.post("/h5/{token}/uploads")
 def h5_upload(
     token: str,
+    request: Request,
     files: list[UploadFile] = File(...),
     student_id: int | None = Form(None),
     student_name: str = Form(""),
@@ -403,11 +614,52 @@ def h5_upload(
     note: str = Form(""),
     direct_wrong: bool = Form(False),
 ):
-    link = db.q1("SELECT * FROM collect_links WHERE token=? AND active=1", token)
-    if not link:
-        raise HTTPException(404, "采集链接无效或已停用")
+    client_ip = request.client.host if request.client else "unknown"
+    _check_h5_rate(f"{client_ip}:{token}")
+    link = _validate_collect_link(token)
+    if len(files) > _H5_MAX_FILES:
+        raise HTTPException(400, f"单次最多上传 {_H5_MAX_FILES} 个文件")
+    for f in files:
+        if f.size is not None and f.size > _H5_MAX_FILE_BYTES:
+            raise HTTPException(413, f"单个文件不能超过 {_H5_MAX_FILE_BYTES // (1024 * 1024)}MB")
+        f.file.seek(0, 2)
+        real_size = f.file.tell()
+        f.file.seek(0)
+        if real_size > _H5_MAX_FILE_BYTES:
+            raise HTTPException(413, f"单个文件不能超过 {_H5_MAX_FILE_BYTES // (1024 * 1024)}MB")
     cyc = _cycle(link["cycle_id"])
-    return _ingest_files(cyc, files, student_id, student_name, uploader_role, uploader_name, note, direct_wrong)
+    effective_role = link["role"] if link.get("role") in ("parent", "student", "teacher") else uploader_role
+    if link.get("student_id"):
+        effective_student_id = int(link["student_id"])
+        effective_student_name = str(link.get("student_name") or "")[:40]
+    elif link.get("show_roster"):
+        effective_student_id = None
+        effective_student_name = student_name.strip()[:40]
+        if student_id:
+            st = db.q1("SELECT id, name FROM students WHERE id=? AND class_id=?", int(student_id), int(cyc["class_id"]))
+            if not st:
+                raise HTTPException(400, "所选学生不属于当前班级")
+            effective_student_id = int(st["id"])
+            effective_student_name = st["name"]
+    else:
+        effective_student_id = None
+        effective_student_name = student_name.strip()[:40]
+    if not effective_student_name:
+        raise HTTPException(400, "请填写或选择学生姓名")
+    safe_note = note.strip()[:300]
+    safe_uploader = (uploader_name or effective_student_name or effective_role).strip()[:40]
+    res = _ingest_files(
+        cyc,
+        files,
+        effective_student_id,
+        effective_student_name,
+        effective_role,
+        safe_uploader,
+        safe_note,
+        direct_wrong,
+        auto_create_student=False,
+    )
+    return {"ok": True, "pages_count": len(res.get("pages") or []), "skipped": res.get("skipped") or []}
 
 
 @router.post("/cycles/{cyc_id}/uploads")

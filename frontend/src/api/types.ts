@@ -123,7 +123,15 @@ export interface CollectLink {
   cycle_id: number;
   role: string;
   label: string;
+  student_id?: number | null;
+  student_name?: string;
+  show_roster?: boolean;
+  is_cloud?: boolean;
+  cloud_url?: string;
+  active?: boolean;
+  expired?: boolean;
   expires_at: string;
+  created_at?: string;
 }
 
 export interface QuestionCut {
@@ -278,6 +286,8 @@ export interface Handout {
   match_threshold?: number | null;
   item_count: number;
   items?: HandoutItem[];
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface EngineInfo {

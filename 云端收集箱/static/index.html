@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>提交错题 · 错题星航</title>
+  <style>
+    :root {
+      --bg: #f1f5ff;
+      --card: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --line: #dbe4f5;
+      --brand: #2563eb;
+      --brand2: #7c3aed;
+      --ok-bg: #ecfdf5;
+      --ok-line: #a7f3d0;
+      --ok-ink: #065f46;
+      --err-bg: #fff1f2;
+      --err-line: #fecdd3;
+      --err-ink: #be123c;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at top right, #e0f2fe 0%, var(--bg) 52%);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      padding: 14px 12px 36px;
+      min-height: 100vh;
+    }
+    .wrap { max-width: 480px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+    .hero {
+      background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 58%, #4338ca 100%);
+      color: #fff;
+      border-radius: 22px;
+      padding: 18px 16px;
+      box-shadow: 0 12px 28px rgba(30, 58, 138, 0.24);
+    }
+    .chip {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.2);
+      border: 1px solid rgba(125, 211, 252, 0.45);
+      color: #bae6fd;
+      margin-bottom: 8px;
+    }
+    .hero h1 { margin: 0; font-size: 19px; line-height: 1.35; font-weight: 800; }
+    .meta { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; }
+    .meta span {
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.14);
+      color: #e0f2fe;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 20px;
+      padding: 15px;
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.04);
+    }
+    .sec-title { font-size: 12px; font-weight: 700; color: #475569; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .roles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }
+    .role-btn {
+      border: 2px solid var(--line);
+      background: #f8fafc;
+      border-radius: 14px;
+      padding: 10px 6px;
+      text-align: center;
+      cursor: pointer;
+      color: #334155;
+      font-weight: 700;
+      font-size: 12px;
+      transition: .15s;
+    }
+    .role-btn small { display: block; margin-top: 2px; font-size: 10px; font-weight: 500; opacity: .78; }
+    .role-btn.active { border-color: #06b6d4; background: #ecfeff; color: #155e75; box-shadow: 0 2px 0 #a5f3fc; }
+    .role-btn:disabled { opacity: .42; cursor: not-allowed; }
+    .input, .select {
+      width: 100%;
+      border: 1.5px solid var(--line);
+      background: #f8fafc;
+      border-radius: 12px;
+      padding: 11px 12px;
+      font-size: 14px;
+      color: var(--ink);
+      outline: none;
+    }
+    .input:focus, .select:focus { border-color: var(--brand); background: #fff; }
+    .locked-student {
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      color: #1e40af;
+      border-radius: 12px;
+      padding: 10px 12px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .row { display: flex; flex-direction: column; gap: 8px; }
+    .pick-btn {
+      width: 100%;
+      border: none;
+      border-radius: 18px;
+      padding: 16px 14px;
+      color: #fff;
+      font-size: 16px;
+      font-weight: 800;
+      cursor: pointer;
+      background: linear-gradient(90deg, #06b6d4 0%, #2563eb 52%, #7c3aed 100%);
+      box-shadow: 0 4px 0 #1e3a8a, 0 10px 22px rgba(37, 99, 235, 0.28);
+    }
+    .pick-btn:active { transform: translateY(1px); }
+    .check-label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--brand); font-weight: 600; cursor: pointer; }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+    .thumb {
+      position: relative;
+      aspect-ratio: 3/4;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      background: #f8fafc;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      text-align: center;
+      padding: 6px;
+      color: #334155;
+      word-break: break-all;
+    }
+    .thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    .thumb .del {
+      position: absolute; top: 4px; right: 4px;
+      width: 22px; height: 22px; border-radius: 999px; border: none;
+      background: rgba(15, 23, 42, 0.72); color: #fff; font-size: 13px; line-height: 1; cursor: pointer;
+    }
+    .thumb .tag {
+      position: absolute; left: 4px; bottom: 4px;
+      font-size: 9px; padding: 1px 5px; border-radius: 999px;
+      background: rgba(15, 23, 42, 0.68); color: #fff;
+    }
+    .progress { height: 8px; border-radius: 999px; background: #dbeafe; overflow: hidden; margin-top: 10px; display: none; }
+    .progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, #06b6d4, #2563eb); transition: width .15s; }
+    .submit-btn {
+      width: 100%;
+      margin-top: 10px;
+      border: none;
+      border-radius: 14px;
+      padding: 13px 16px;
+      background: #2563eb;
+      color: #fff;
+      font-size: 15px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+    .submit-btn:disabled { opacity: .5; cursor: not-allowed; }
+    .banner {
+      border-radius: 14px;
+      padding: 11px 12px;
+      font-size: 13px;
+      line-height: 1.5;
+      font-weight: 600;
+      display: none;
+    }
+    .banner.ok { display: block; background: var(--ok-bg); border: 1px solid var(--ok-line); color: var(--ok-ink); }
+    .banner.err { display: block; background: var(--err-bg); border: 1px solid var(--err-line); color: var(--err-ink); }
+    .hint { font-size: 11px; color: var(--muted); line-height: 1.5; text-align: center; }
+    .center-card { text-align: center; padding: 28px 20px; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div id="loading" class="card center-card">正在加载提交入口…</div>
+
+    <div id="errorView" class="card center-card hidden">
+      <div style="font-size:17px;font-weight:800;color:#be123c;margin-bottom:6px;" id="errorTitle">链接无效或已过期</div>
+      <div style="font-size:13px;color:#64748b;" id="errorDesc">请联系老师重新发送最新的错题收集链接。</div>
+    </div>
+
+    <div id="mainView" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+      <div class="hero">
+        <div class="chip">错题星航 · 云端安全收集</div>
+        <h1 id="heroTitle">错题收集</h1>
+        <div class="meta" id="heroMeta"></div>
+      </div>
+
+      <div id="okBanner" class="banner"></div>
+      <div id="errBanner" class="banner"></div>
+
+      <div class="card">
+        <div class="sec-title"><span>1. 身份与学生信息</span></div>
+        <div class="roles" id="roleGroup">
+          <button type="button" class="role-btn" data-role="parent">🏠 家长端<small>拍作业/错题</small></button>
+          <button type="button" class="role-btn" data-role="student">🎒 学生端<small>自拍不会的题</small></button>
+          <button type="button" class="role-btn" data-role="teacher">👩‍🏫 老师端<small>随堂测补拍</small></button>
+        </div>
+        <div class="row">
+          <div id="lockedStudentBox" class="locked-student hidden"></div>
+          <select id="studentSelect" class="select hidden">
+            <option value="">请选择学生姓名</option>
+          </select>
+          <input id="studentNameInput" class="input" maxlength="40" placeholder="请输入学生姓名（必填，例如：张明）" />
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-title">
+          <span>2. 上传错题照片或 PDF</span>
+          <label class="check-label">
+            <input type="checkbox" id="directWrong" />
+            单图即 1 道错题
+          </label>
+        </div>
+        <button type="button" class="pick-btn" id="pickBtn">📷 拍照 / 从相册选错题</button>
+        <input id="fileInput" type="file" accept="image/*,.pdf" multiple class="hidden" />
+        <div style="margin-top:8px;font-size:11px;color:#64748b;" id="compressTip">大图会自动无感压缩上传，弱网/微信内也能快速提交。</div>
+        <div style="margin-top:10px;">
+          <input id="noteInput" class="input" maxlength="300" placeholder="备注（选填：如第 3 题符号算错、这道完全没思路）" />
+        </div>
+        <div id="previewGrid" class="grid hidden"></div>
+        <div id="progressWrap" class="progress"><div id="progressBar" class="progress-bar"></div></div>
+        <button type="button" id="submitBtn" class="submit-btn hidden">提交错题</button>
+      </div>
+
+      <div class="hint">隐私保护：本页面仅用于提交错题，不会展示其他同学的信息或提交记录。<br/>提交后老师将整理错因并生成专属举一反三练习。</div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const m = location.pathname.match(/\/h5\/([^\/?#]+)/);
+      let token = '';
+      if (m) {
+        try { token = decodeURIComponent(m[1]); } catch (e) { token = ''; }
+      }
+      const $ = (id) => document.getElementById(id);
+
+      let info = null;
+      let role = 'parent';
+      let items = [];
+      let submittedTotal = 0;
+      let busy = false;
+
+      function showErr(msg) {
+        const el = $('errBanner');
+        el.className = 'banner err';
+        el.textContent = msg;
+      }
+      function clearErr() {
+        const el = $('errBanner');
+        el.className = 'banner';
+        el.textContent = '';
+      }
+      function showOk(msg) {
+        const el = $('okBanner');
+        el.className = 'banner ok';
+        el.textContent = msg;
+      }
+      function fmtSize(bytes) {
+        if (bytes < 1024) return bytes + 'B';
+        if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + 'KB';
+        return (bytes / (1024 * 1024)).toFixed(1) + 'MB';
+      }
+
+      async function compressImage(file) {
+        const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+        if (isPdf || !/^image\//i.test(file.type) || file.size <= 700 * 1024) {
+          return { file, origSize: file.size, compressed: false, isPdf };
+        }
+        try {
+          const bmp = await new Promise((resolve, reject) => {
+            const img = new Image();
+            const url = URL.createObjectURL(file);
+            img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+            img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('load failed')); };
+            img.src = url;
+          });
+          const maxSide = 2000;
+          let w = bmp.naturalWidth || bmp.width;
+          let h = bmp.naturalHeight || bmp.height;
+          if (Math.max(w, h) > maxSide) {
+            const ratio = maxSide / Math.max(w, h);
+            w = Math.round(w * ratio);
+            h = Math.round(h * ratio);
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(bmp, 0, 0, w, h);
+          const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+          if (!blob || blob.size >= file.size) {
+            return { file, origSize: file.size, compressed: false, isPdf: false };
+          }
+          const newName = file.name.replace(/\.[^.]+$/, '') + '.jpg';
+          return { file: new File([blob], newName, { type: 'image/jpeg' }), origSize: file.size, compressed: true, isPdf: false };
+        } catch (e) {
+          return { file, origSize: file.size, compressed: false, isPdf: false };
+        }
+      }
+
+      function renderRoles() {
+        const locked = info && info.role_lock && info.role_lock !== 'any' ? info.role_lock : null;
+        if (locked) role = locked;
+        document.querySelectorAll('.role-btn').forEach((btn) => {
+          const r = btn.getAttribute('data-role');
+          btn.classList.toggle('active', r === role);
+          btn.disabled = Boolean(locked && locked !== r);
+        });
+      }
+
+      function renderFiles() {
+        const grid = $('previewGrid');
+        const submitBtn = $('submitBtn');
+        if (items.length === 0) {
+          grid.classList.add('hidden');
+          submitBtn.classList.add('hidden');
+          grid.innerHTML = '';
+          return;
+        }
+        grid.classList.remove('hidden');
+        submitBtn.classList.remove('hidden');
+        submitBtn.textContent = `提交错题（${items.length} 个文件）`;
+        grid.innerHTML = '';
+        items.forEach((it, idx) => {
+          const div = document.createElement('div');
+          div.className = 'thumb';
+          if (it.isPdf) {
+            div.textContent = it.file.name;
+          } else {
+            const img = document.createElement('img');
+            img.src = it.preview;
+            img.alt = '待上传';
+            div.appendChild(img);
+          }
+          const tag = document.createElement('span');
+          tag.className = 'tag';
+          tag.textContent = (it.compressed ? '已压 ' : '') + fmtSize(it.file.size);
+          div.appendChild(tag);
+          const del = document.createElement('button');
+          del.type = 'button';
+          del.className = 'del';
+          del.textContent = '×';
+          del.onclick = () => {
+            if (it.preview) URL.revokeObjectURL(it.preview);
+            items.splice(idx, 1);
+            renderFiles();
+          };
+          div.appendChild(del);
+          grid.appendChild(div);
+        });
+      }
+
+      async function load() {
+        if (!token) {
+          $('loading').classList.add('hidden');
+          $('errorView').classList.remove('hidden');
+          return;
+        }
+        try {
+          const res = await fetch('/api/h5/' + encodeURIComponent(token));
+          if (!res.ok) {
+            const j = await res.json().catch(() => ({}));
+            $('loading').classList.add('hidden');
+            $('errorView').classList.remove('hidden');
+            $('errorTitle').textContent = res.status === 410 ? '该收集链接已过期' : '采集链接无效或已停用';
+            if (j.detail) $('errorDesc').textContent = j.detail + '，请联系老师重新发送。';
+            return;
+          }
+          info = await res.json();
+          $('loading').classList.add('hidden');
+          $('mainView').classList.remove('hidden');
+
+          const title = [info.class_name, info.cycle_title].filter(Boolean).join(' · ') || info.label || '错题收集';
+          $('heroTitle').textContent = title;
+          document.title = title + ' · 提交错题';
+          const meta = $('heroMeta');
+          meta.innerHTML = '';
+          const addChip = (text) => {
+            const sp = document.createElement('span');
+            sp.textContent = text;
+            meta.appendChild(sp);
+          };
+          if (info.subject) addChip(`学科：${info.subject}`);
+          if (info.start_date || info.end_date) addChip(`${info.start_date} ~ ${info.end_date}`);
+          if (info.trigger_at) addChip(`汇总：${info.trigger_at.replace('T', ' ')}`);
+
+          renderRoles();
+
+          if (info.locked_student_name) {
+            $('lockedStudentBox').textContent = '专属提交学生：' + info.locked_student_name;
+            $('lockedStudentBox').classList.remove('hidden');
+            $('studentNameInput').classList.add('hidden');
+            $('studentSelect').classList.add('hidden');
+          } else if (info.show_roster && Array.isArray(info.students) && info.students.length > 0) {
+            const sel = $('studentSelect');
+            sel.classList.remove('hidden');
+            info.students.forEach((s) => {
+              const opt = document.createElement('option');
+              opt.value = String(s.id);
+              opt.textContent = s.name;
+              sel.appendChild(opt);
+            });
+            $('studentNameInput').placeholder = '或直接输入学生姓名';
+            sel.onchange = () => { if (sel.value) $('studentNameInput').value = ''; };
+            $('studentNameInput').oninput = () => { if ($('studentNameInput').value.trim()) sel.value = ''; };
+          }
+          if (info.max_files) {
+            $('compressTip').textContent = `单次最多 ${info.max_files} 个文件（单文件 ≤ ${info.max_file_mb || 15}MB），大图自动压缩上传。`;
+          }
+        } catch (e) {
+          $('loading').classList.add('hidden');
+          $('errorView').classList.remove('hidden');
+          $('errorTitle').textContent = '网络异常，请稍后重试';
+        }
+      }
+
+      document.querySelectorAll('.role-btn').forEach((btn) => {
+        btn.onclick = () => {
+          if (btn.disabled) return;
+          role = btn.getAttribute('data-role');
+          renderRoles();
+        };
+      });
+
+      $('pickBtn').onclick = () => $('fileInput').click();
+      $('fileInput').onchange = async (e) => {
+        clearErr();
+        const picked = Array.from(e.target.files || []);
+        e.target.value = '';
+        if (!picked.length) return;
+        const limit = (info && info.max_files) || 12;
+        if (items.length + picked.length > limit) {
+          showErr(`单次最多上传 ${limit} 个文件`);
+          return;
+        }
+        $('pickBtn').textContent = '正在优化图片…';
+        $('pickBtn').disabled = true;
+        try {
+          for (const f of picked) {
+            const res = await compressImage(f);
+            items.push({
+              file: res.file,
+              compressed: res.compressed,
+              isPdf: res.isPdf,
+              preview: res.isPdf ? '' : URL.createObjectURL(res.file),
+            });
+          }
+        } finally {
+          $('pickBtn').textContent = '📷 拍照 / 从相册选错题';
+          $('pickBtn').disabled = false;
+        }
+        renderFiles();
+      };
+
+      $('submitBtn').onclick = () => {
+        if (busy || !items.length || !info) return;
+        clearErr();
+        let studentId = '';
+        let studentName = '';
+        if (info.locked_student_name) {
+          studentName = info.locked_student_name;
+        } else {
+          const sel = $('studentSelect');
+          if (!sel.classList.contains('hidden') && sel.value) {
+            studentId = sel.value;
+            studentName = sel.options[sel.selectedIndex].textContent || '';
+          } else {
+            studentName = $('studentNameInput').value.trim();
+          }
+        }
+        if (!studentName) {
+          showErr('请先选择或填写学生姓名');
+          return;
+        }
+        const fd = new FormData();
+        items.forEach((it) => fd.append('files', it.file));
+        if (studentId) fd.append('student_id', studentId);
+        fd.append('student_name', studentName);
+        fd.append('uploader_role', role);
+        fd.append('uploader_name', studentName);
+        fd.append('note', $('noteInput').value.trim());
+        fd.append('direct_wrong', $('directWrong').checked ? 'true' : 'false');
+
+        busy = true;
+        $('submitBtn').disabled = true;
+        $('progressWrap').style.display = 'block';
+        $('progressBar').style.width = '0%';
+
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/h5/' + encodeURIComponent(token) + '/uploads');
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable) {
+            $('progressBar').style.width = Math.round((ev.loaded / ev.total) * 100) + '%';
+          }
+        };
+        xhr.onload = () => {
+          busy = false;
+          $('submitBtn').disabled = false;
+          $('progressWrap').style.display = 'none';
+          if (xhr.status >= 200 && xhr.status < 300) {
+            const j = JSON.parse(xhr.responseText || '{}');
+            const cnt = j.files_count || items.length;
+            submittedTotal += cnt;
+            items.forEach((it) => { if (it.preview) URL.revokeObjectURL(it.preview); });
+            items = [];
+            $('noteInput').value = '';
+            renderFiles();
+            showOk(`提交成功！本次收到 ${cnt} 个文件（累计 ${submittedTotal} 个）。老师汇总后将为您生成专属举一反三练习。`);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          } else {
+            let msg = '提交失败，请重试';
+            try { msg = JSON.parse(xhr.responseText).detail || msg; } catch (e) {}
+            showErr(msg);
+          }
+        };
+        xhr.onerror = () => {
+          busy = false;
+          $('submitBtn').disabled = false;
+          $('progressWrap').style.display = 'none';
+          showErr('网络异常，请检查网络后重试');
+        };
+        xhr.send(fd);
+      };
+
+      load();
+    })();
+  </script>
+</body>
+</html>

@@ -29,6 +29,35 @@ import { MathText } from '../components/MathText';
 import { QCardExportModal, type QCardExportTarget } from '../components/QCardExportModal';
 import type { Book, BookQuestion, Cycle, EngineInfo, Handout, HandoutItem } from '../api/types';
 
+function shortenBookTitle(raw: string, maxLen = 22): string {
+  const original = (raw || '').trim();
+  if (!original) return '未命名教辅';
+  let s = original
+    // 去掉常见网站/来源尾注
+    .replace(/\s*[-_—–·]\s*(?:组卷网|学科网|菁优网|21世纪教育|21cnjy|教习网|中小学教育网|百度文库)\s*$/i, '')
+    .replace(/\s*[（(](?:组卷网|学科网|菁优网|教习网|人教版|北师大版|苏教版|沪教版|浙教版|鲁教版|冀教版|外研版)[）)]\s*/g, '')
+    // 去掉省市县区等冗长行政区划前缀（保留后面的学校/机构名）
+    .replace(/^(?:[\u4e00-\u9fa5]{2,4}(?:省|自治区|直辖市))?(?:[\u4e00-\u9fa5]{2,5}(?:市|自治州|地区|盟))?(?:[\u4e00-\u9fa5]{2,5}(?:县|区|旗|市))(?=.{4,})/, '')
+    // 精简学年学期表达
+    .replace(/20(\d{2})[~～\-—–]20(\d{2})学年?第一学期/g, '$1-$2上')
+    .replace(/20(\d{2})[~～\-—–]20(\d{2})学年?第二学期/g, '$1-$2下')
+    .replace(/20(\d{2})[~～\-—–]20(\d{2})学年?/g, '$1-$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s) s = original;
+  if (s.length > maxLen) {
+    return `${s.slice(0, maxLen - 1)}…`;
+  }
+  return s;
+}
+
+function formatShortTime(iso?: string): string {
+  if (!iso) return '';
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);
+  if (!m) return '';
+  return `${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
+}
+
 export function HandoutComposePage() {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -58,6 +87,15 @@ export function HandoutComposePage() {
   const [reportEngine, setReportEngine] = useState('');
   const [enriching, setEnriching] = useState(false);
   const [qcardTarget, setQcardTarget] = useState<QCardExportTarget | null>(null);
+  const [bookPickerOpen, setBookPickerOpen] = useState(false);
+  const [bookPickerQuery, setBookPickerQuery] = useState('');
+  const [bookPickerKind, setBookPickerKind] = useState<'all' | 'book' | 'paper'>('all');
+  const [bookPickerSubject, setBookPickerSubject] = useState('');
+  const [bookPickerOnlySelected, setBookPickerOnlySelected] = useState(false);
+  const [showAllSelectedBooks, setShowAllSelectedBooks] = useState(false);
+  const [handoutSearch, setHandoutSearch] = useState('');
+  const [handoutCycleFilter, setHandoutCycleFilter] = useState<string>('');
+  const [deletingHandoutId, setDeletingHandoutId] = useState<number | null>(null);
 
   const handoutsQ = useQuery<Handout[]>({ queryKey: ['handouts'], queryFn: () => apiGet('/api/handouts') });
   const cyclesQ = useQuery<Cycle[]>({ queryKey: ['cycles'], queryFn: () => apiGet('/api/cycles') });
@@ -283,6 +321,68 @@ export function HandoutComposePage() {
     .filter((b) => selectedBookIds.includes(b.id))
     .reduce((sum, b) => sum + (b.question_count || 0), 0);
 
+  const selectedBookList = useMemo(() => {
+    const map = new Map(books.map((b) => [b.id, b]));
+    return selectedBookIds.map((bid) => map.get(bid)).filter((b): b is Book => Boolean(b));
+  }, [books, selectedBookIds]);
+
+  const bookSubjects = useMemo(
+    () => Array.from(new Set(books.map((b) => b.subject).filter(Boolean))),
+    [books],
+  );
+
+  const filteredBooks = useMemo(() => {
+    const q = bookPickerQuery.trim().toLowerCase();
+    return books.filter((b) => {
+      if (bookPickerKind !== 'all' && (b.kind || 'book') !== bookPickerKind) return false;
+      if (bookPickerSubject && b.subject !== bookPickerSubject) return false;
+      if (bookPickerOnlySelected && !selectedBookIds.includes(b.id)) return false;
+      if (q) {
+        const hay = `${b.title} ${shortenBookTitle(b.title)} ${b.subject} ${b.grade} ${b.edition}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [books, bookPickerKind, bookPickerSubject, bookPickerOnlySelected, bookPickerQuery, selectedBookIds]);
+
+  const filteredHandouts = useMemo(() => {
+    const list = handoutsQ.data || [];
+    const q = handoutSearch.trim().toLowerCase();
+    return list.filter((h) => {
+      if (handoutCycleFilter === 'current' && activeCycle && h.cycle_id !== activeCycle.id) return false;
+      if (handoutCycleFilter && handoutCycleFilter !== 'current' && String(h.cycle_id || '') !== handoutCycleFilter) {
+        return false;
+      }
+      if (q) {
+        const booksText = (h.books || []).map((b) => `${b.title} ${shortenBookTitle(b.title)}`).join(' ');
+        const hay = `#${h.id} ${h.id} ${h.title} ${h.subtitle || ''} ${h.cycle_title || ''} ${booksText}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [handoutsQ.data, handoutSearch, handoutCycleFilter, activeCycle]);
+
+  const handleDeleteHandout = async (h: Handout) => {
+    if (deletingHandoutId === h.id) return;
+    setDeletingHandoutId(h.id);
+    try {
+      await apiDelete(`/api/handouts/${h.id}`);
+      const remaining = (handoutsQ.data || []).filter((item) => item.id !== h.id);
+      qc.removeQueries({ queryKey: ['handout', h.id] });
+      await qc.invalidateQueries({ queryKey: ['handouts'] });
+      if (activeId === h.id) {
+        if (remaining.length > 0) {
+          navigate(`/handouts/${remaining[0].id}`, { replace: true });
+        } else {
+          navigate('/handouts', { replace: true });
+        }
+      }
+      toast(`已删除讲义 #${h.id}`);
+    } finally {
+      setDeletingHandoutId(null);
+    }
+  };
+
   const strategyLabelMap: Record<string, string> = {
     best: '综合最优',
     priority: '按顺位优先',
@@ -356,88 +456,278 @@ export function HandoutComposePage() {
                 作业对应教辅（支持 1 对多选）
               </span>
               <span className="px-2 py-0.5 rounded-full bg-blue-50 text-brand font-bold text-[11px]">
-                已对应 {selectedBookIds.length}/{books.length} 本 · 共 {selectedQuestionTotal} 道已拆题
+                已选 {selectedBookList.length}/{books.length} 本 · 共 {selectedQuestionTotal} 题
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
               <button
-                onClick={() => updateCycleBookBinding(books.map((b) => b.id))}
-                className="px-2 py-0.5 rounded-lg bg-white border border-border-light hover:border-brand font-semibold"
+                type="button"
+                onClick={() => setBookPickerOpen((v) => !v)}
+                className={`px-2.5 py-1 rounded-lg border font-semibold flex items-center gap-1 transition ${
+                  bookPickerOpen
+                    ? 'bg-brand text-white border-brand'
+                    : 'bg-white border-brand/40 text-brand hover:bg-blue-50'
+                }`}
               >
-                全选教辅
+                <Search className="w-3 h-3" />
+                {bookPickerOpen ? '收起教辅库' : `筛选/选择教辅 (${books.length})`}
+                {bookPickerOpen ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
               </button>
               {activeCycle?.subject && (
                 <button
+                  type="button"
                   onClick={() =>
                     updateCycleBookBinding(
                       books.filter((b) => b.subject === activeCycle.subject).map((b) => b.id),
                     )
                   }
-                  className="px-2 py-0.5 rounded-lg bg-white border border-border-light hover:border-brand font-semibold"
+                  className="px-2 py-1 rounded-lg bg-white border border-border-light hover:border-brand font-semibold"
                 >
                   只选同科 ({activeCycle.subject})
                 </button>
               )}
               <button
-                onClick={() => updateCycleBookBinding([])}
-                className="px-2 py-0.5 rounded-lg bg-white border border-border-light hover:border-rose-300 text-ink-secondary font-semibold"
+                type="button"
+                onClick={() => updateCycleBookBinding(books.map((b) => b.id))}
+                className="px-2 py-1 rounded-lg bg-white border border-border-light hover:border-brand font-semibold"
               >
-                清空(仅原题)
+                全选
               </button>
+              {selectedBookList.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => updateCycleBookBinding([])}
+                  className="px-2 py-1 rounded-lg bg-white border border-border-light hover:border-rose-300 text-ink-secondary font-semibold"
+                >
+                  清空
+                </button>
+              )}
             </div>
           </div>
 
+          {/* 已选教辅精简展示条（仅显示已选，避免教辅过多撑爆页面） */}
           {books.length === 0 ? (
             <div className="text-xs text-ink-muted py-1">
-              当前暂无已上传教辅，请先去「教辅拆题」上传并拆解至少一本教辅 PDF。
+              当前暂无已上传教辅，请先去「教辅与试卷」上传并拆解至少一本教辅 PDF。
+            </div>
+          ) : selectedBookList.length === 0 ? (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-ink-muted bg-white/60 border border-dashed border-border-light rounded-xl px-3 py-2">
+              <span>当前未绑定教辅（生成讲义时将使用原错题重练）。</span>
+              <button
+                type="button"
+                onClick={() => setBookPickerOpen(true)}
+                className="text-brand font-semibold hover:underline"
+              >
+                点击选择教辅/试卷
+              </button>
             </div>
           ) : (
-            <div className="flex flex-wrap gap-2">
-              {books.map((b) => {
-                const orderIdx = selectedBookIds.indexOf(b.id);
-                const selected = orderIdx !== -1;
-                return (
-                  <div
-                    key={b.id}
-                    onClick={() => toggleBookSelection(b.id)}
-                    className={`px-2.5 py-1.5 rounded-xl border text-xs cursor-pointer transition flex items-center gap-1.5 select-none ${
-                      selected
-                        ? 'bg-white border-brand ring-1 ring-blue-200 text-ink-primary shadow-sm'
-                        : 'bg-white/60 border-border-light text-ink-muted hover:border-slate-300'
-                    }`}
-                  >
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(showAllSelectedBooks ? selectedBookList : selectedBookList.slice(0, 6)).map((b, orderIdx) => (
+                <div
+                  key={b.id}
+                  title={`${b.title}（${b.kind === 'paper' ? '试卷' : '教辅'} · ${b.subject} · ${b.question_count}题）`}
+                  className="max-w-full pl-2 pr-1.5 py-1 rounded-xl bg-white border border-brand/60 ring-1 ring-blue-100 text-xs flex items-center gap-1.5 shadow-sm"
+                >
+                  {matchStrategy === 'priority' ? (
+                    <span className="w-4 h-4 rounded bg-brand text-white text-[10px] font-bold flex items-center justify-center shrink-0">
+                      {orderIdx + 1}
+                    </span>
+                  ) : (
                     <span
-                      className={`w-4 h-4 rounded flex items-center justify-center border text-[10px] font-bold shrink-0 ${
-                        selected ? 'bg-brand border-brand text-white' : 'bg-white border-slate-300'
+                      className={`px-1 py-0.2 rounded text-[10px] font-bold shrink-0 ${
+                        b.kind === 'paper' ? 'bg-amber-50 text-amber-700' : 'bg-blue-50 text-brand'
                       }`}
                     >
-                      {selected ? (matchStrategy === 'priority' ? orderIdx + 1 : <Check className="w-3 h-3" />) : ''}
+                      {b.kind === 'paper' ? '卷' : '辅'}
                     </span>
-                    <span className="font-semibold">{b.title}</span>
-                    <span className="text-[11px] text-ink-muted">
-                      {b.subject} · {b.question_count}题
-                    </span>
-                    {b.question_count === 0 && (
-                      <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 text-[10px] font-semibold">
-                        待拆题
-                      </span>
-                    )}
-                    {selected && matchStrategy === 'priority' && orderIdx > 0 && (
-                      <button
-                        type="button"
-                        title="提高该教辅匹配优先级"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          bumpBookPriority(b.id);
-                        }}
-                        className="ml-0.5 p-0.5 rounded hover:bg-blue-50 text-brand"
+                  )}
+                  <span className="font-semibold text-ink-primary truncate max-w-[200px] sm:max-w-[240px]">
+                    {shortenBookTitle(b.title)}
+                  </span>
+                  <span className="text-[11px] text-ink-muted shrink-0">{b.question_count}题</span>
+                  {matchStrategy === 'priority' && orderIdx > 0 && (
+                    <button
+                      type="button"
+                      title="提高该教辅匹配优先级"
+                      onClick={() => bumpBookPriority(b.id)}
+                      className="p-0.5 rounded hover:bg-blue-50 text-brand shrink-0"
+                    >
+                      <ArrowLeft className="w-3 h-3" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    title={`取消绑定「${b.title}」`}
+                    onClick={() => toggleBookSelection(b.id)}
+                    className="p-0.5 rounded-md text-ink-muted hover:text-rose-600 hover:bg-rose-50 transition shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+              {selectedBookList.length > 6 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllSelectedBooks((v) => !v)}
+                  className="px-2.5 py-1 rounded-xl bg-white border border-border-light text-[11px] font-semibold text-brand hover:border-brand"
+                >
+                  {showAllSelectedBooks ? '收起多余项' : `+${selectedBookList.length - 6} 本更多`}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* 可搜索/筛选的教辅库折叠面板 */}
+          {bookPickerOpen && books.length > 0 && (
+            <div className="rounded-xl bg-white border border-border-light p-2.5 space-y-2 shadow-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[180px]">
+                  <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    value={bookPickerQuery}
+                    onChange={(e) => setBookPickerQuery(e.target.value)}
+                    placeholder="搜索教辅或试卷名称、学科、年级…"
+                    className="input pl-8 pr-7 py-1 text-xs w-full"
+                  />
+                  {bookPickerQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setBookPickerQuery('')}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink-primary"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center rounded-lg border border-border-light bg-subtle p-0.5 text-[11px]">
+                  {(
+                    [
+                      ['all', '全部'],
+                      ['book', '教辅'],
+                      ['paper', '试卷'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setBookPickerKind(val)}
+                      className={`px-2 py-0.5 rounded-md font-semibold transition ${
+                        bookPickerKind === val ? 'bg-white text-brand shadow-sm' : 'text-ink-secondary hover:text-ink-primary'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {bookSubjects.length > 1 && (
+                  <select
+                    value={bookPickerSubject}
+                    onChange={(e) => setBookPickerSubject(e.target.value)}
+                    className="input w-auto py-1 text-xs"
+                  >
+                    <option value="">全部学科</option>
+                    {bookSubjects.map((sub) => (
+                      <option key={sub} value={sub}>
+                        {sub}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                <label className="flex items-center gap-1 text-[11px] text-ink-secondary cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={bookPickerOnlySelected}
+                    onChange={(e) => setBookPickerOnlySelected(e.target.checked)}
+                    className="rounded border-slate-300 text-brand focus:ring-brand"
+                  />
+                  仅看已选
+                </label>
+
+                <span className="text-[11px] text-ink-muted ml-auto">
+                  显示 {filteredBooks.length}/{books.length} 本
+                </span>
+                {(bookPickerQuery || bookPickerKind !== 'all' || bookPickerSubject) && filteredBooks.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const merged = Array.from(new Set([...selectedBookIds, ...filteredBooks.map((b) => b.id)]));
+                      updateCycleBookBinding(merged);
+                    }}
+                    className="px-2 py-0.5 rounded-lg bg-blue-50 text-brand text-[11px] font-semibold hover:bg-blue-100"
+                  >
+                    勾选这 {filteredBooks.length} 本
+                  </button>
+                )}
+              </div>
+
+              {filteredBooks.length === 0 ? (
+                <div className="text-center text-xs text-ink-muted py-5">
+                  未找到匹配的教辅或试卷，
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBookPickerQuery('');
+                      setBookPickerKind('all');
+                      setBookPickerSubject('');
+                      setBookPickerOnlySelected(false);
+                    }}
+                    className="text-brand font-semibold hover:underline ml-1"
+                  >
+                    重置筛选
+                  </button>
+                </div>
+              ) : (
+                <div className="max-h-56 overflow-y-auto pr-1 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">
+                  {filteredBooks.map((b) => {
+                    const orderIdx = selectedBookIds.indexOf(b.id);
+                    const selected = orderIdx !== -1;
+                    return (
+                      <div
+                        key={b.id}
+                        title={b.title}
+                        onClick={() => toggleBookSelection(b.id)}
+                        className={`px-2.5 py-2 rounded-xl border text-xs cursor-pointer transition flex items-center gap-2 select-none min-w-0 ${
+                          selected
+                            ? 'bg-blue-50/50 border-brand text-ink-primary shadow-sm'
+                            : 'bg-subtle/40 border-border-light text-ink-secondary hover:bg-white hover:border-slate-300'
+                        }`}
                       >
-                        <ArrowLeft className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
+                        <span
+                          className={`w-4 h-4 rounded flex items-center justify-center border text-[10px] font-bold shrink-0 ${
+                            selected ? 'bg-brand border-brand text-white' : 'bg-white border-slate-300'
+                          }`}
+                        >
+                          {selected ? (matchStrategy === 'priority' ? orderIdx + 1 : <Check className="w-3 h-3" />) : ''}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="font-semibold text-ink-primary truncate">{shortenBookTitle(b.title, 26)}</div>
+                          <div className="text-[11px] text-ink-muted flex items-center gap-1.5 mt-0.5">
+                            <span
+                              className={`px-1 rounded text-[10px] font-semibold ${
+                                b.kind === 'paper' ? 'bg-amber-50 text-amber-700' : 'bg-slate-100 text-ink-secondary'
+                              }`}
+                            >
+                              {b.kind === 'paper' ? '试卷' : '教辅'}
+                            </span>
+                            <span>{b.subject}</span>
+                            <span>·</span>
+                            <span>{b.question_count}题</span>
+                            {b.question_count === 0 && (
+                              <span className="px-1 rounded bg-amber-50 text-amber-700 text-[10px] font-semibold">
+                                待拆题
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -489,29 +779,118 @@ export function HandoutComposePage() {
         </div>
       </div>
 
-      {/* 已有讲义列表切换 */}
+      {/* 已有讲义列表切换（支持搜索、周期筛选与清晰删除） */}
       {handoutsQ.data && handoutsQ.data.length > 0 && (
-        <div className="flex gap-2 overflow-x-auto pb-1">
-          {handoutsQ.data.map((h) => (
-            <div
-              key={h.id}
-              onClick={() => navigate(`/handouts/${h.id}`)}
-              className={`px-3 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer flex items-center gap-2 whitespace-nowrap ${
-                activeId === h.id ? 'bg-brand text-white border-brand' : 'bg-white border-border-light text-ink-secondary'
-              }`}
-            >
-              <span>{h.title} ({h.item_count}组)</span>
-              <Trash2
-                className="w-3 h-3 opacity-70 hover:opacity-100"
-                onClick={async (e) => {
-                  e.stopPropagation();
-                  await apiDelete(`/api/handouts/${h.id}`);
-                  qc.invalidateQueries({ queryKey: ['handouts'] });
-                  if (activeId === h.id) navigate('/handouts');
-                }}
-              />
+        <div className="card p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs">
+              <span className="font-extrabold text-ink-primary">已生成讲义</span>
+              <span className="px-2 py-0.5 rounded-full bg-slate-100 text-ink-secondary font-bold text-[11px]">
+                {filteredHandouts.length === handoutsQ.data.length
+                  ? `共 ${handoutsQ.data.length} 份`
+                  : `筛选 ${filteredHandouts.length}/${handoutsQ.data.length} 份`}
+              </span>
             </div>
-          ))}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  value={handoutSearch}
+                  onChange={(e) => setHandoutSearch(e.target.value)}
+                  placeholder="搜索讲义标题、#编号、教辅…"
+                  className="input pl-8 pr-7 py-1 text-xs w-52 sm:w-60"
+                />
+                {handoutSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setHandoutSearch('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink-primary"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              <select
+                value={handoutCycleFilter}
+                onChange={(e) => setHandoutCycleFilter(e.target.value)}
+                className="input w-auto py-1 text-xs"
+              >
+                <option value="">全部收集周期</option>
+                {activeCycle && <option value="current">仅看当前周期（{activeCycle.title}）</option>}
+                {(cyclesQ.data || []).map((c) => (
+                  <option key={c.id} value={String(c.id)}>
+                    {c.class_name} · {c.title}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {filteredHandouts.length === 0 ? (
+            <div className="text-xs text-ink-muted py-2 text-center">
+              没有符合筛选条件的讲义，
+              <button
+                type="button"
+                onClick={() => {
+                  setHandoutSearch('');
+                  setHandoutCycleFilter('');
+                }}
+                className="text-brand font-semibold hover:underline ml-1"
+              >
+                显示全部
+              </button>
+            </div>
+          ) : (
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {filteredHandouts.map((h) => {
+                const isActive = activeId === h.id;
+                const isDeleting = deletingHandoutId === h.id;
+                const timeLabel = formatShortTime(h.created_at);
+                return (
+                  <div
+                    key={h.id}
+                    onClick={() => navigate(`/handouts/${h.id}`)}
+                    title={`${h.title} (#${h.id} · ${h.item_count}组${timeLabel ? ` · ${timeLabel}` : ''})`}
+                    className={`pl-2.5 pr-1.5 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer flex items-center gap-1.5 whitespace-nowrap transition shrink-0 ${
+                      isActive
+                        ? 'bg-brand text-white border-brand shadow-sm'
+                        : 'bg-subtle/60 border-border-light text-ink-secondary hover:bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`px-1.5 py-0.2 rounded-md text-[10px] font-bold ${
+                        isActive ? 'bg-white/20 text-white' : 'bg-white text-ink-muted border border-border-light'
+                      }`}
+                    >
+                      #{h.id}
+                    </span>
+                    <span className="max-w-[180px] truncate">{h.title}</span>
+                    <span className={`text-[11px] ${isActive ? 'text-white/85' : 'text-ink-muted'}`}>
+                      ({h.item_count}组{timeLabel ? ` · ${timeLabel}` : ''})
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isDeleting}
+                      title={`删除讲义 #${h.id}`}
+                      aria-label={`删除讲义 #${h.id}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        handleDeleteHandout(h);
+                      }}
+                      className={`ml-0.5 p-1 rounded-lg transition shrink-0 ${
+                        isActive
+                          ? 'text-white/80 hover:text-white hover:bg-white/20'
+                          : 'text-ink-muted hover:text-rose-600 hover:bg-rose-50'
+                      } ${isDeleting ? 'opacity-40 cursor-wait' : ''}`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -525,8 +904,11 @@ export function HandoutComposePage() {
                 <div className="text-xs text-ink-muted flex flex-wrap items-center gap-1.5">
                   <span>{handout.subtitle}</span>
                   {(handout.books || []).length > 0 && (
-                    <span className="px-2 py-0.5 rounded-full bg-blue-50 text-brand font-semibold text-[11px]">
-                      对应教辅：{handout.books!.map((b) => b.title).join('、')}
+                    <span
+                      title={handout.books!.map((b) => b.title).join('、')}
+                      className="px-2 py-0.5 rounded-full bg-blue-50 text-brand font-semibold text-[11px] max-w-[360px] truncate"
+                    >
+                      对应教辅：{handout.books!.map((b) => shortenBookTitle(b.title, 18)).join('、')}
                     </span>
                   )}
                   <span className="px-2 py-0.5 rounded-full bg-slate-100 text-ink-secondary font-semibold text-[11px]">
@@ -1094,8 +1476,8 @@ export function HandoutComposePage() {
                   <option value="bound">当前作业对应教辅（{boundSearchBookIds.length}本）</option>
                 )}
                 {(booksQ.data || []).map((b) => (
-                  <option key={b.id} value={String(b.id)}>
-                    {b.title}（{b.question_count}题）
+                  <option key={b.id} value={String(b.id)} title={b.title}>
+                    {shortenBookTitle(b.title, 26)}（{b.question_count}题）
                   </option>
                 ))}
               </select>

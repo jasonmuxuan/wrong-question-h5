@@ -1,0 +1,19 @@
+{$DOMAIN} {
+  encode gzip zstd
+
+  header {
+    X-Content-Type-Options "nosniff"
+    X-Frame-Options "DENY"
+    Referrer-Policy "no-referrer"
+    Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    -Server
+  }
+
+  request_body {
+    max_size 200MB
+  }
+
+  reverse_proxy cloud-inbox:8080 {
+    header_up X-Forwarded-For {remote_host}
+  }
+}

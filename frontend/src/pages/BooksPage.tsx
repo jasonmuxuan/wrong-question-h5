@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { BookOpen, CheckSquare, FileCode2, FileUp, History, Search, Sparkles, Square, Trash2 } from 'lucide-react';
+import { BookOpen, CheckSquare, ChevronLeft, ChevronRight, FileCode2, FileUp, History, Search, Sparkles, Square, Trash2 } from 'lucide-react';
 import { apiDelete, apiGet, apiPatch, apiPost, isEngineConfigError, toast, uploadWithProgress } from '../api/client';
 import { MascotBot } from '../components/CartoonArt';
 import { EngineQuickSetupModal } from '../components/EngineQuickSetupModal';
@@ -28,9 +28,26 @@ function expandPagesSpec(spec: string, maxPage = 99999): number[] {
   return Array.from(out).sort((a, b) => a - b);
 }
 
+const QUESTIONS_PAGE_SIZE = 15;
+
+function buildPageNumbers(current: number, total: number): Array<number | 'ellipsis'> {
+  if (total <= 7) {
+    return Array.from({ length: total }, (_, i) => i + 1);
+  }
+  const pages: Array<number | 'ellipsis'> = [1];
+  const start = Math.max(2, current - 1);
+  const end = Math.min(total - 1, current + 1);
+  if (start > 2) pages.push('ellipsis');
+  for (let p = start; p <= end; p += 1) pages.push(p);
+  if (end < total - 1) pages.push('ellipsis');
+  pages.push(total);
+  return pages;
+}
+
 export function BooksPage() {
   const qc = useQueryClient();
   const fileRef = useRef<HTMLInputElement>(null);
+  const questionListRef = useRef<HTMLDivElement>(null);
 
   const [selectedBookId, setSelectedBookId] = useState<number | null>(null);
   const [checkedBookIds, setCheckedBookIds] = useState<number[]>([]);
@@ -39,7 +56,8 @@ export function BooksPage() {
   const [searchQ, setSearchQ] = useState('');
   const [searchScope, setSearchScope] = useState<'current' | 'checked' | 'all'>('current');
   const [pageFilterSpec, setPageFilterSpec] = useState('');
-  const [pageLimit, setPageLimit] = useState(60);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [jumpPageInput, setJumpPageInput] = useState('');
   const [busy, setBusy] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const [qcardTarget, setQcardTarget] = useState<QCardExportTarget | null>(null);
@@ -64,11 +82,17 @@ export function BooksPage() {
 
   useEffect(() => {
     setPageFilterSpec('');
-    setPageLimit(60);
+    setCurrentPage(1);
   }, [activeBook?.id]);
 
   const effectiveSearchScope =
     searchScope === 'checked' && validCheckedIds.length === 0 ? 'current' : searchScope;
+
+  const checkedIdsKey = validCheckedIds.join(',');
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [effectiveSearchScope, checkedIdsKey, pageFilterSpec, searchQ]);
 
   const filteredPagesList = useMemo(
     () => (effectiveSearchScope === 'current' && pageFilterSpec.trim() ? expandPagesSpec(pageFilterSpec, activeBook?.page_count || 99999) : []),
@@ -80,10 +104,11 @@ export function BooksPage() {
       'book-questions',
       effectiveSearchScope,
       activeBook?.id,
-      validCheckedIds.join(','),
+      checkedIdsKey,
       effectiveSearchScope === 'current' ? pageFilterSpec.trim() : '',
       searchQ,
-      pageLimit,
+      currentPage,
+      QUESTIONS_PAGE_SIZE,
     ],
     queryFn: () => {
       const params = new URLSearchParams();
@@ -94,11 +119,32 @@ export function BooksPage() {
         params.set('book_ids', validCheckedIds.join(','));
       }
       if (searchQ.trim()) params.set('q', searchQ.trim());
-      params.set('limit', String(pageLimit));
+      params.set('limit', String(QUESTIONS_PAGE_SIZE));
+      params.set('offset', String((currentPage - 1) * QUESTIONS_PAGE_SIZE));
       return apiGet(`/api/book-questions?${params.toString()}`);
     },
+    placeholderData: (prev) => prev,
     enabled: books.length > 0,
   });
+
+  const totalQuestions = questionsQ.data?.total || 0;
+  const totalPages = Math.max(1, Math.ceil(totalQuestions / QUESTIONS_PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const pageStartIdx = totalQuestions === 0 ? 0 : (safePage - 1) * QUESTIONS_PAGE_SIZE + 1;
+  const pageEndIdx = totalQuestions === 0 ? 0 : Math.min(totalQuestions, pageStartIdx + (questionsQ.data?.items?.length || 0) - 1);
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
+
+  const goToPage = (p: number) => {
+    const target = Math.max(1, Math.min(totalPages, p));
+    if (target === currentPage) return;
+    setCurrentPage(target);
+    questionListRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   const toggleCheckedBook = (bid: number) => {
     setCheckedBookIds((prev) => (prev.includes(bid) ? prev.filter((x) => x !== bid) : [...prev, bid]));
@@ -444,7 +490,7 @@ export function BooksPage() {
                     value={searchQ}
                     onChange={(e) => {
                       setSearchQ(e.target.value);
-                      setPageLimit(60);
+                      setCurrentPage(1);
                     }}
                     placeholder="输入题干关键词或知识点搜题（FTS5 全文检索）"
                     className="input pl-9"
@@ -501,7 +547,7 @@ export function BooksPage() {
                         value={pageFilterSpec}
                         onChange={(e) => {
                           setPageFilterSpec(e.target.value);
-                          setPageLimit(60);
+                          setCurrentPage(1);
                         }}
                         placeholder="指定页码如 64-75"
                         className="input w-28 text-xs py-1 px-2 bg-white"
@@ -511,7 +557,7 @@ export function BooksPage() {
                           value={/^\d+$/.test(pageFilterSpec.trim()) ? pageFilterSpec.trim() : ''}
                           onChange={(e) => {
                             setPageFilterSpec(e.target.value);
-                            setPageLimit(60);
+                            setCurrentPage(1);
                           }}
                           className="input w-auto text-xs py-1 bg-white"
                         >
@@ -545,7 +591,7 @@ export function BooksPage() {
                     <button
                       onClick={() => {
                         setPageFilterSpec('');
-                        setPageLimit(60);
+                        setCurrentPage(1);
                       }}
                       className={`px-2.5 py-1 rounded-lg border font-semibold transition ${
                         !pageFilterSpec.trim()
@@ -563,7 +609,7 @@ export function BooksPage() {
                           key={`${batch.id}-${batch.pages_spec}`}
                           onClick={() => {
                             setPageFilterSpec(batch.pages_spec);
-                            setPageLimit(Math.max(60, batch.question_count || 60));
+                            setCurrentPage(1);
                           }}
                           title={`拆解时间：${(batch.created_at || '').replace('T', ' ').slice(0, 19)}${batch.model_name ? ` · ${batch.model_name}` : ''}`}
                           className={`px-2.5 py-1 rounded-lg border font-semibold transition flex items-center gap-1.5 ${
@@ -583,25 +629,53 @@ export function BooksPage() {
                 </div>
               )}
 
-              <div className="flex items-center justify-between text-xs text-ink-muted">
-                <span>
-                  当前显示 {questionsQ.data?.items?.length || 0} / 命中 {questionsQ.data?.total || 0} 题
-                  {effectiveSearchScope === 'current' && pageFilterSpec.trim() ? `（页码筛选：${pageFilterSpec.trim()}）` : ''}
-                </span>
-                {effectiveSearchScope === 'current' && pageFilterSpec.trim() && (
-                  <button
-                    onClick={() => {
-                      setPageFilterSpec('');
-                      setPageLimit(60);
-                    }}
-                    className="text-brand hover:underline font-semibold"
-                  >
-                    查看全部页码
-                  </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span>
+                    {totalQuestions > 0
+                      ? `第 ${pageStartIdx}-${pageEndIdx} 题 / 共 ${totalQuestions} 题（每页 ${QUESTIONS_PAGE_SIZE} 题）`
+                      : '命中 0 题'}
+                    {effectiveSearchScope === 'current' && pageFilterSpec.trim() ? ` · 页码筛选：${pageFilterSpec.trim()}` : ''}
+                  </span>
+                  {questionsQ.isFetching && <span className="text-brand font-semibold">加载中…</span>}
+                  {effectiveSearchScope === 'current' && pageFilterSpec.trim() && (
+                    <button
+                      onClick={() => {
+                        setPageFilterSpec('');
+                        setCurrentPage(1);
+                      }}
+                      className="text-brand hover:underline font-semibold"
+                    >
+                      查看全部页码
+                    </button>
+                  )}
+                </div>
+                {totalPages > 1 && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={safePage <= 1}
+                      onClick={() => goToPage(safePage - 1)}
+                      className="px-2 py-0.5 rounded-lg border border-border-light bg-white text-ink-secondary hover:border-brand disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-0.5"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                    </button>
+                    <span className="px-2 font-semibold text-ink-primary">
+                      {safePage} / {totalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safePage >= totalPages}
+                      onClick={() => goToPage(safePage + 1)}
+                      className="px-2 py-0.5 rounded-lg border border-border-light bg-white text-ink-secondary hover:border-brand disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-0.5"
+                    >
+                      下一页 <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 )}
               </div>
 
-              <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
+              <div ref={questionListRef} className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
                 {(questionsQ.data?.items || []).map((q) => (
                   <div key={q.id} className="border border-border-light rounded-xl p-3 bg-subtle space-y-2">
                     <div className="flex items-center justify-between text-xs">
@@ -637,7 +711,13 @@ export function BooksPage() {
                       <MathText text={q.stem_text} />
                     </div>
                     {q.crop_url && (
-                      <img src={q.crop_url} alt={q.label} className="max-h-40 rounded-lg border bg-white object-contain" />
+                      <img
+                        src={q.crop_url}
+                        alt={q.label}
+                        loading="lazy"
+                        decoding="async"
+                        className="max-h-40 rounded-lg border bg-white object-contain"
+                      />
                     )}
                     {q.answer_text && (
                       <div className="text-xs text-emerald-700">
@@ -646,17 +726,74 @@ export function BooksPage() {
                     )}
                   </div>
                 ))}
-                {(questionsQ.data?.total || 0) > (questionsQ.data?.items?.length || 0) && (
-                  <div className="pt-2 text-center">
-                    <button
-                      onClick={() => setPageLimit((n) => n + 60)}
-                      className="btn btn-outline text-xs"
-                    >
-                      加载更多（已显示 {questionsQ.data!.items.length} / 共 {questionsQ.data!.total} 题）
-                    </button>
-                  </div>
-                )}
               </div>
+
+              {totalPages > 1 && (
+                <div className="pt-2 border-t border-border-light flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-ink-muted">
+                    第 {safePage} / {totalPages} 页 · 共 {totalQuestions} 题
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={safePage <= 1}
+                      onClick={() => goToPage(safePage - 1)}
+                      className="px-2.5 py-1 rounded-lg border border-border-light bg-white text-ink-secondary hover:border-brand disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-0.5 font-semibold"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                    </button>
+                    {buildPageNumbers(safePage, totalPages).map((item, idx) =>
+                      item === 'ellipsis' ? (
+                        <span key={`e-${idx}`} className="px-1.5 text-ink-muted">
+                          …
+                        </span>
+                      ) : (
+                        <button
+                          key={item}
+                          type="button"
+                          onClick={() => goToPage(item)}
+                          className={`min-w-[28px] px-2 py-1 rounded-lg border font-semibold transition ${
+                            item === safePage
+                              ? 'bg-brand text-white border-brand shadow-sm'
+                              : 'bg-white border-border-light text-ink-secondary hover:border-brand'
+                          }`}
+                        >
+                          {item}
+                        </button>
+                      ),
+                    )}
+                    <button
+                      type="button"
+                      disabled={safePage >= totalPages}
+                      onClick={() => goToPage(safePage + 1)}
+                      className="px-2.5 py-1 rounded-lg border border-border-light bg-white text-ink-secondary hover:border-brand disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-0.5 font-semibold"
+                    >
+                      下一页 <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const n = Number(jumpPageInput);
+                        if (Number.isFinite(n) && n >= 1) {
+                          goToPage(Math.floor(n));
+                          setJumpPageInput('');
+                        }
+                      }}
+                      className="flex items-center gap-1 ml-1"
+                    >
+                      <input
+                        value={jumpPageInput}
+                        onChange={(e) => setJumpPageInput(e.target.value.replace(/\D/g, ''))}
+                        placeholder="页码"
+                        className="input w-14 py-1 px-2 text-xs text-center bg-white"
+                      />
+                      <button type="submit" className="px-2 py-1 rounded-lg border border-border-light bg-white hover:border-brand font-semibold text-ink-secondary">
+                        跳转
+                      </button>
+                    </form>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
