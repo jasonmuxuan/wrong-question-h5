@@ -227,6 +227,211 @@ def _parse_opts_for_gddoc(opts: list[str]) -> list[dict]:
     return parsed
 
 
+WRONG_PRINT_CSS = CSS + """
+.stu-filter{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.stu-chip{border:1px solid #cbd5e1;background:#fff;color:#334155;padding:4px 10px;border-radius:999px;font-size:12px;cursor:pointer;font-weight:600}
+.stu-chip.active{background:var(--brand);border-color:var(--brand);color:#fff}
+.stu-header{border-bottom:2px solid #1e3a8a;padding-bottom:8px;margin-bottom:14px;display:flex;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;gap:8px}
+.stu-header h2{margin:0;font-size:18px;color:#1e3a8a}
+.stu-header .meta{font-size:12.5px;color:#475569}
+.q-stem{font-size:14.5px;line-height:1.75;color:var(--ink)}
+body.hide-img .orig-fig{display:none}
+.orig-fig{margin-top:8px;text-align:left}.orig-fig img{max-width:100%;max-height:240px;border:1px solid #e2e8f0;border-radius:6px;background:#fff}
+@media print{
+  body.split-student .stu-section + .stu-section{page-break-before:always;break-before:page}
+  .stu-header{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+}
+"""
+
+WRONG_PRINT_JS = """
+function toggleMode(btn){
+  const t=document.body.classList.toggle('teacher-mode');
+  btn.textContent=t?'当前：教师解析版（点切学生版）':'当前：学生重练版（点切教师版）';
+}
+function toggleDiag(btn){
+  const h=document.body.classList.toggle('hide-diag');
+  btn.textContent=h?'显示错因诊断':'隐藏错因诊断';
+}
+function toggleImg(btn){
+  const h=document.body.classList.toggle('hide-img');
+  btn.textContent=h?'显示原题截图':'隐藏原题截图';
+}
+function toggleSplit(btn){
+  const s=document.body.classList.toggle('split-student');
+  btn.textContent=s?'按人分页打印：开':'按人分页打印：关';
+}
+function filterStu(btn, stu){
+  document.querySelectorAll('.stu-chip').forEach(b=>b.classList.remove('active'));
+  btn.classList.add('active');
+  document.querySelectorAll('.unit[data-student]').forEach(el=>{
+    el.style.display=(stu==='__ALL__'||el.dataset.student===stu)?'':'none';
+  });
+  document.querySelectorAll('.stu-section[data-section-student]').forEach(sec=>{
+    if(stu==='__ALL__'){sec.style.display='';return;}
+    const anyVisible=[...sec.querySelectorAll('.unit[data-student]')].some(u=>u.style.display!=='none');
+    sec.style.display=anyVisible?'':'none';
+  });
+}
+"""
+
+
+def render_wrong_items_html(
+    cycle: dict,
+    wrongs: list[dict],
+    group_mode: str = "by_student",
+    teacher_default: bool = False,
+    student_title: str = "",
+) -> str:
+    """将当前周期已结构化的错题重新排版为 A4 自包含 HTML（可直接浏览器打印/导出 PDF）。"""
+    if group_mode not in ("by_student", "by_knowledge", "flat"):
+        group_mode = "by_student"
+
+    buckets: dict[str, list[dict]] = defaultdict(list)
+    stu_names: list[str] = []
+    for w in wrongs:
+        stu = (w.get("student_name") or "").strip() or "未指定学生"
+        if stu not in stu_names:
+            stu_names.append(stu)
+        if group_mode == "by_student":
+            key = stu
+        elif group_mode == "by_knowledge":
+            kps = w.get("knowledge_points") or []
+            key = kps[0] if kps else "综合巩固"
+        else:
+            key = "错题重练汇总"
+        buckets[key].append(w)
+
+    body_classes = ["split-student"] if group_mode == "by_student" else []
+    if teacher_default:
+        body_classes.append("teacher-mode")
+    else:
+        body_classes.append("hide-diag")
+
+    sections_html: list[str] = []
+    global_idx = 0
+    for sec_key, group in buckets.items():
+        cards: list[str] = []
+        local_idx = 0
+        for w in group:
+            global_idx += 1
+            local_idx += 1
+            num = local_idx if group_mode == "by_student" else global_idx
+            stu = (w.get("student_name") or "").strip() or "未指定学生"
+            badges = [f'<span class="badge b-src">{html.escape(stu)}</span>']
+            if w.get("qtype"):
+                badges.append(f'<span class="badge b-orig">{html.escape(w["qtype"])}</span>')
+            for kp in (w.get("knowledge_points") or [])[:3]:
+                badges.append(f'<span class="badge b-kp">{html.escape(kp)}</span>')
+            for tg in (w.get("error_tags") or [])[:3]:
+                badges.append(f'<span class="badge b-err">{html.escape(tg)}</span>')
+
+            stem = w.get("stem_text") or ""
+            opts = w.get("options") or []
+            if not opts:
+                stem, opts = split_options(stem)
+            opts_html = ""
+            if opts:
+                opts_html = '<div class="opts">' + "".join(f"<div>{render(o)}</div>" for o in opts) + "</div>"
+
+            fig_b64 = _img_b64(w.get("figure_rel_path"))
+            crop_b64 = _img_b64(w.get("crop_rel_path"))
+            fig_html = f'<div class="fig"><img src="{fig_b64}" alt="题目配图" /></div>' if fig_b64 else ""
+            crop_html = f'<div class="orig-fig"><div style="font-size:11.5px;color:#64748b;margin-bottom:3px">原题截图对照：</div><img src="{crop_b64}" alt="原错题截图" /></div>' if crop_b64 else ""
+
+            diag_parts = []
+            if w.get("handwritten_summary"):
+                diag_parts.append(f"<div><b>手写痕迹：</b>{render(w['handwritten_summary'])}</div>")
+            if w.get("error_analysis"):
+                diag_parts.append(f"<div><b>错因诊断：</b>{render(w['error_analysis'])}</div>")
+            if w.get("teach_tip"):
+                diag_parts.append(f"<div><b>讲解点拨：</b>{render(w['teach_tip'])}</div>")
+            diag_html = f'<div class="diag-box">{"".join(diag_parts)}</div>' if diag_parts else ""
+
+            ans_parts = []
+            if w.get("correct_answer"):
+                ans_parts.append(f"<div><b>参考答案：</b>{render(w['correct_answer'])}</div>")
+            if w.get("solution_analysis"):
+                ans_parts.append(f"<div><b>解题解析：</b>{render(w['solution_analysis'])}</div>")
+            ans_html = f'<div class="ans-box">{"".join(ans_parts)}</div>' if ans_parts else ""
+
+            cards.append(
+                f"""<div class="unit" data-student="{html.escape(stu)}">
+  <div class="unit-head"><strong>第 {num} 题</strong> {' '.join(badges)}</div>
+  <div class="q-stem">{render(stem)}{opts_html}{fig_html}</div>
+  {crop_html}
+  {diag_html}
+  <div class="work-space"></div>
+  {ans_html}
+</div>"""
+            )
+
+        if group_mode == "by_student":
+            sec_head = (
+                f'<div class="stu-header">'
+                f'<h2>{html.escape(sec_key)} · 错题重练卷</h2>'
+                f'<div class="meta">共 {len(group)} 题 ｜ 日期：__________ ｜ 订正签字：__________</div>'
+                f"</div>"
+            )
+        else:
+            sec_head = f'<div class="sec-title">{html.escape(sec_key)}（{len(group)} 题）</div>'
+        sections_html.append(
+            f'<div class="stu-section" data-section-student="{html.escape(sec_key)}">{sec_head}{"".join(cards)}</div>'
+        )
+
+    cls_name = html.escape(cycle.get("class_name") or "")
+    cyc_title = html.escape(cycle.get("title") or "本周错题")
+    subject = html.escape(cycle.get("subject") or "")
+    page_title = f"{html.escape(student_title)} · " if student_title else ""
+    page_title += f"{cls_name + ' · ' if cls_name else ''}{cyc_title}（错题重排）"
+    stu_chips = ""
+    if len(stu_names) > 1:
+        chips = [f'<button class="stu-chip active" onclick="filterStu(this, \'__ALL__\')">全部（{len(wrongs)}题）</button>']
+        for sn in stu_names:
+            cnt = sum(1 for w in wrongs if ((w.get("student_name") or "").strip() or "未指定学生") == sn)
+            chips.append(
+                f'<button class="stu-chip" onclick="filterStu(this, \'{html.escape(sn, quote=True)}\')">{html.escape(sn)}（{cnt}题）</button>'
+            )
+        stu_chips = f'<div class="stu-filter">{"".join(chips)}</div>'
+
+    split_btn = (
+        '<button onclick="toggleSplit(this)">按人分页打印：开</button>'
+        if group_mode == "by_student" and len(stu_names) > 1
+        else ""
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{page_title}</title>
+<style>{WRONG_PRINT_CSS}</style>
+</head>
+<body class="{' '.join(body_classes)}">
+<div class="toolbar" style="flex-wrap:wrap">
+  <div style="font-size:12.5px;color:#334155;font-weight:600">共 {len(wrongs)} 道错题 · {len(stu_names)} 位学生</div>
+  <div class="btns">
+    <button onclick="toggleMode(this)">{'当前：教师解析版（点切学生版）' if teacher_default else '当前：学生重练版（点切教师版）'}</button>
+    <button onclick="toggleDiag(this)">{'隐藏错因诊断' if teacher_default else '显示错因诊断'}</button>
+    <button onclick="toggleImg(this)">隐藏原题截图</button>
+    {split_btn}
+    <button class="pri" onclick="window.print()">打印 / 导出 PDF</button>
+  </div>
+  {stu_chips}
+</div>
+<div class="paper">
+  <div class="header">
+    <h1>{page_title}</h1>
+    <div class="sub">学科：{subject or '综合'} ｜ 重排错题共 {len(wrongs)} 题 ｜ 点击右上角「打印 / 导出 PDF」可另存为 A4 PDF</div>
+    <div class="stu-bar"><span>姓名：{html.escape(student_title) if student_title else '______________'}</span><span>班级：{cls_name or '______________'}</span><span>日期：______________</span></div>
+  </div>
+  {''.join(sections_html) if sections_html else '<div style="text-align:center;color:#64748b;padding:40px">暂无已结构化错题</div>'}
+</div>
+<script>{WRONG_PRINT_JS}</script>
+</body>
+</html>"""
+
+
 def render_gddoc_md(handout: dict, items: list[dict]) -> str:
     """严格按 gddoc-md-writer 协议导出，可直接导入讲义编辑器。"""
     title = (handout.get("title") or "本周错题精讲与举一反三").replace("\n", " ")

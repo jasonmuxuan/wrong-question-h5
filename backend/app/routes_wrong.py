@@ -1,10 +1,17 @@
 """错题结构化与错因分析接口（只对手动勾选的错题执行，不做作业批改打分）。"""
 from __future__ import annotations
 
+import io
+import re
 import time
-from fastapi import APIRouter, Body, HTTPException
+import zipfile
+from collections import defaultdict
+from urllib.parse import quote
 
-from . import db, jobs, kpgraph, pdfutil, telemetry, workqueue
+from fastapi import APIRouter, Body, HTTPException
+from fastapi.responses import HTMLResponse, StreamingResponse
+
+from . import db, export, jobs, kpgraph, pdfutil, reports, telemetry, workqueue
 from .config import FILES_DIR
 from .engines import get_engine
 from .engines.base import EngineError
@@ -182,6 +189,134 @@ def structure_wrong_cuts(cyc_id: int, body: dict = Body(default={})):
     except EngineError as e:
         raise HTTPException(502, str(e)) from e
     return {"items": items, "count": len(items), "failed": len(errors), "error": errors[0] if errors else ""}
+
+
+def _safe_filename(name: str, fallback: str = "未命名") -> str:
+    s = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (name or "").strip()).strip(" .")
+    return (s or fallback)[:60]
+
+
+def _cycle_wrongs_for_export(cyc_id: int, student: str = "") -> tuple[dict, list[dict]]:
+    cyc = db.q1("SELECT * FROM cycles WHERE id=?", cyc_id)
+    if not cyc:
+        raise HTTPException(404, "周期不存在")
+    cls = db.q1("SELECT name FROM classes WHERE id=?", cyc["class_id"])
+    cyc_out = {**cyc, "class_name": cls["name"] if cls else ""}
+    rows = [wrong_out(r) for r in db.q("SELECT * FROM wrong_items WHERE cycle_id=? ORDER BY student_id, id", cyc_id)]
+    st_filter = (student or "").strip()
+    if st_filter and st_filter != "__ALL__":
+        rows = [w for w in rows if ((w.get("student_name") or "").strip() or "未指定学生") == st_filter]
+    return cyc_out, rows
+
+
+def _content_disposition(filename: str) -> dict[str, str]:
+    encoded = quote(filename)
+    return {"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"}
+
+
+@router.get("/cycles/{cyc_id}/wrong-items/export.html", response_class=HTMLResponse)
+def export_cycle_wrong_html(
+    cyc_id: int,
+    group_mode: str = "by_student",
+    student: str = "",
+    teacher: int = 0,
+    download: int = 0,
+):
+    cyc, wrongs = _cycle_wrongs_for_export(cyc_id, student=student)
+    if not wrongs:
+        raise HTTPException(404, "当前筛选下暂无已结构化的错题")
+    st_title = "" if (not student or student == "__ALL__") else student.strip()
+    html_text = export.render_wrong_items_html(
+        cycle=cyc,
+        wrongs=wrongs,
+        group_mode=group_mode,
+        teacher_default=bool(teacher),
+        student_title=st_title,
+    )
+    headers = {}
+    if download:
+        fname = f"{_safe_filename(cyc.get('title') or '错题重排')}{f'_{_safe_filename(st_title)}' if st_title else ''}.html"
+        headers = _content_disposition(fname)
+    return HTMLResponse(html_text, headers=headers)
+
+
+@router.get("/cycles/{cyc_id}/wrong-items/mistake-report.html", response_class=HTMLResponse)
+def export_cycle_mistake_report_html(
+    cyc_id: int,
+    student: str = "",
+    download: int = 0,
+):
+    cyc, wrongs = _cycle_wrongs_for_export(cyc_id, student=student)
+    if not wrongs:
+        raise HTTPException(404, "当前筛选下暂无已结构化的错题")
+    items = [{"included": True, "wrong_item": w} for w in wrongs]
+    st_title = "" if (not student or student == "__ALL__") else student.strip()
+    handout_meta = {
+        "title": f"{cyc.get('title') or '本周错题'}{f' · {st_title}' if st_title else ''}",
+        "class_name": cyc.get("class_name") or "",
+        "cycle_title": cyc.get("title") or "",
+    }
+    html_text = reports.render_mistake_analysis_report(handout_meta, items, cycle=cyc)
+    headers = {}
+    if download:
+        fname = f"{_safe_filename(cyc.get('title') or '错题分析报告')}{f'_{_safe_filename(st_title)}' if st_title else ''}_错题分析报告.html"
+        headers = _content_disposition(fname)
+    return HTMLResponse(html_text, headers=headers)
+
+
+@router.get("/cycles/{cyc_id}/wrong-items/export-by-student.zip")
+def export_cycle_wrong_by_student_zip(cyc_id: int, student: str = ""):
+    cyc, wrongs = _cycle_wrongs_for_export(cyc_id, student=student)
+    if not wrongs:
+        raise HTTPException(404, "当前筛选下暂无已结构化的错题")
+
+    by_stu: dict[str, list[dict]] = defaultdict(list)
+    for w in wrongs:
+        sn = (w.get("student_name") or "").strip() or "未指定学生"
+        by_stu[sn].append(w)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        if len(by_stu) > 1 or not student or student == "__ALL__":
+            all_html = export.render_wrong_items_html(cycle=cyc, wrongs=wrongs, group_mode="by_student", teacher_default=False)
+            zf.writestr("00_全部学生_错题重排练习（可打印PDF）.html", all_html.encode("utf-8"))
+            all_items = [{"included": True, "wrong_item": w} for w in wrongs]
+            all_rep = reports.render_mistake_analysis_report(
+                {"title": cyc.get("title") or "本周错题", "class_name": cyc.get("class_name") or "", "cycle_title": cyc.get("title") or ""},
+                all_items,
+                cycle=cyc,
+            )
+            zf.writestr("00_全部学生_错题分析报告.html", all_rep.encode("utf-8"))
+
+        for sn, group in by_stu.items():
+            folder = _safe_filename(sn, "未指定学生")
+            stu_html = export.render_wrong_items_html(
+                cycle=cyc, wrongs=group, group_mode="flat", teacher_default=False, student_title=sn
+            )
+            zf.writestr(f"{folder}/{folder}_错题重排练习（可打印PDF）.html", stu_html.encode("utf-8"))
+            stu_rep = reports.render_mistake_analysis_report(
+                {"title": f"{cyc.get('title') or '本周错题'} · {sn}", "class_name": cyc.get("class_name") or "", "cycle_title": cyc.get("title") or ""},
+                [{"included": True, "wrong_item": w} for w in group],
+                cycle=cyc,
+            )
+            zf.writestr(f"{folder}/{folder}_错题分析报告.html", stu_rep.encode("utf-8"))
+
+            for idx, w in enumerate(group, 1):
+                rel = w.get("crop_rel_path")
+                if not rel:
+                    continue
+                img_path = pdfutil.abs_path(rel)
+                if not img_path.is_file():
+                    continue
+                qtype = _safe_filename(w.get("qtype") or "错题", "错题")
+                kp = _safe_filename((w.get("knowledge_points") or [""])[0] or "", "原题")
+                ext = img_path.suffix.lower() or ".png"
+                zf.write(img_path, arcname=f"{folder}/原题截图/{idx:02d}_{qtype}_{kp}{ext}")
+
+    buf.seek(0)
+    st_suffix = f"_{_safe_filename(student)}" if student and student != "__ALL__" else "_按学生分类"
+    zip_name = f"{_safe_filename(cyc.get('title') or '本周错题')}{st_suffix}.zip"
+    return StreamingResponse(buf, media_type="application/zip", headers=_content_disposition(zip_name))
 
 
 @router.get("/wrong-items")

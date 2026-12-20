@@ -227,6 +227,40 @@ def delete_cycle(cyc_id: int):
     return {"ok": True, **({"warnings": revoke_warnings} if revoke_warnings else {})}
 
 
+@router.post("/cycles/batch-delete")
+def batch_delete_cycles(body: dict = Body(...)):
+    raw_ids = body.get("ids") or []
+    ids: list[int] = []
+    for x in raw_ids:
+        try:
+            v = int(x)
+            if v > 0 and v not in ids:
+                ids.append(v)
+        except (TypeError, ValueError):
+            continue
+    if not ids:
+        raise HTTPException(400, "请先选择要删除的历史错题收集")
+    deleted: list[int] = []
+    failed: list[dict] = []
+    warnings: list[str] = []
+    for cid in ids:
+        try:
+            res = delete_cycle(cid)
+            deleted.append(cid)
+            warnings.extend(res.get("warnings") or [])
+        except HTTPException as exc:
+            failed.append({"id": cid, "error": str(exc.detail)})
+        except Exception as exc:  # noqa: BLE001
+            failed.append({"id": cid, "error": str(exc)})
+    return {
+        "ok": len(failed) == 0,
+        "deleted": deleted,
+        "deleted_count": len(deleted),
+        "failed": failed,
+        "warnings": warnings,
+    }
+
+
 _H5_MAX_FILES = 12
 _H5_MAX_FILE_BYTES = 15 * 1024 * 1024
 _H5_RATE_LIMIT = 30
