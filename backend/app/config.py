@@ -57,6 +57,16 @@ DEFAULT_SETTINGS: dict = {
         "auto_cut": True,
         "last_run_key": "",
     },
+    "figure_enhance": {
+        "mode": "ai_svg",  # ai_svg | ai_image | local_clean
+        "svg_engine": "auto",  # auto | openai_compat | gemini_api | tiku_agent | codex_cli | antigravity_cli
+        "image_provider": "openai_edits",  # openai_edits | openai_chat_image | gemini_image
+        "reuse_openai_auth": True,
+        "image_base_url": "",
+        "image_api_key": "",
+        "image_model": "",
+        "timeout": 180,
+    },
     "engines": {
         "docling": {
             "do_ocr": True,
@@ -198,6 +208,15 @@ def save_settings(patch: dict) -> dict:
             ci["base_url"] = _sanitize_http_url(ci["base_url"])
     if "public_base_url" in patch_copy and isinstance(patch_copy["public_base_url"], str):
         patch_copy["public_base_url"] = _sanitize_http_url(patch_copy["public_base_url"])
+    fe = patch_copy.get("figure_enhance")
+    if isinstance(fe, dict):
+        if "image_api_key" in fe:
+            if fe["image_api_key"] == "":
+                fe.pop("image_api_key")
+            elif fe["image_api_key"] is None:
+                fe["image_api_key"] = ""
+        if "image_base_url" in fe and isinstance(fe["image_base_url"], str):
+            fe["image_base_url"] = _sanitize_http_url(fe["image_base_url"])
     new = _merge(cur, patch_copy)
     with _lock:
         SETTINGS_PATH.write_text(json.dumps(new, ensure_ascii=False, indent=2), "utf-8")
@@ -229,4 +248,9 @@ def public_settings(s: dict | None = None) -> dict:
         val = ci.pop("sync_secret")
         ci["sync_secret_set"] = bool(val)
         ci["sync_secret_masked"] = mask(val)
+    fe = s.get("figure_enhance")
+    if isinstance(fe, dict) and "image_api_key" in fe:
+        val = fe.pop("image_api_key")
+        fe["image_api_key_set"] = bool(val)
+        fe["image_api_key_masked"] = mask(val)
     return s

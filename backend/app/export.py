@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import html
 import json
+import mimetypes
 import re
 from collections import defaultdict
 
@@ -75,7 +76,8 @@ def _img_b64(rel_path: str | None) -> str | None:
     p = pdfutil.abs_path(rel_path)
     if not p.exists():
         return None
-    return "data:image/png;base64," + base64.b64encode(p.read_bytes()).decode()
+    mime = mimetypes.guess_type(p.name)[0] or "image/png"
+    return f"data:{mime};base64," + base64.b64encode(p.read_bytes()).decode()
 
 
 def _group_items(items: list[dict], mode: str) -> list[tuple[str, list[dict]]]:

@@ -6,13 +6,14 @@ import re
 import time
 import zipfile
 from collections import defaultdict
+from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
 
-from . import db, export, jobs, kpgraph, pdfutil, reports, telemetry, workqueue
-from .config import FILES_DIR
+from . import db, export, figure_enhance, jobs, kpgraph, pdfutil, reports, telemetry, workqueue
+from .config import FILES_DIR, load_settings
 from .engines import get_engine
 from .engines.base import EngineError
 
@@ -30,6 +31,8 @@ def wrong_out(w: dict) -> dict:
         "cycle_title": cyc["title"] if cyc else "",
         "crop_url": pdfutil.file_url(w.get("crop_rel_path")),
         "figure_url": pdfutil.file_url(w.get("figure_rel_path")),
+        "figure_orig_url": pdfutil.file_url(w.get("figure_orig_rel_path")),
+        "figure_source": w.get("figure_source") or "",
     }
 
 
@@ -67,7 +70,8 @@ def _structure_one(eng, run, cyc: dict, c: dict) -> dict:
         if not cur:
             raise EngineError("分析期间这个题目框被删除或改动了，结果没有保存")
 
-        existing = db.q1("SELECT id FROM wrong_items WHERE cut_id=?", c["id"])
+        existing = db.q1("SELECT id, figure_rel_path, figure_orig_rel_path FROM wrong_items WHERE cut_id=?", c["id"])
+        prev_figs = (existing.get("figure_rel_path"), existing.get("figure_orig_rel_path")) if existing else (None, None)
         data = {
             "cut_id": c["id"],
             "cycle_id": cyc["id"],
@@ -81,6 +85,8 @@ def _structure_one(eng, run, cyc: dict, c: dict) -> dict:
             "knowledge_points": res.get("knowledge_points") or [],
             "crop_rel_path": c["crop_rel_path"],
             "figure_rel_path": fig_rel,
+            "figure_orig_rel_path": None,
+            "figure_source": "",
             "handwritten_summary": res.get("handwritten_summary") or "",
             "correct_answer": res.get("correct_answer") or "",
             "error_tags": res.get("error_tags") or [],
@@ -104,6 +110,9 @@ def _structure_one(eng, run, cyc: dict, c: dict) -> dict:
             wid = db.insert("wrong_items", data)
         kpgraph.sync_item(wid, cross=res.get("cross_subject_kps") or [], subject_known=bool(res.get("subject")))
         db.update("question_cuts", c["id"], {"structured_status": "done"})
+    protect = {p for p in (c.get("crop_rel_path"), fig_rel) if p}
+    for old_p in prev_figs:
+        _unlink_unreferenced_figure(old_p, protect)
     return wrong_out(db.q1("SELECT * FROM wrong_items WHERE id=?", wid))
 
 
@@ -414,12 +423,204 @@ def reanalyze_wrong_item(wid: int, body: dict = Body(default={})):
     return wrong_out(db.q1("SELECT * FROM wrong_items WHERE id=?", wid))
 
 
+def _unlink_unreferenced_figure(rel_path: str | None, protect_paths: set[str]) -> None:
+    if not rel_path or rel_path in protect_paths:
+        return
+    ref = db.q1(
+        "SELECT id FROM wrong_items WHERE figure_rel_path=? OR figure_orig_rel_path=? LIMIT 1",
+        rel_path,
+        rel_path,
+    )
+    if not ref:
+        try:
+            p = pdfutil.abs_path(rel_path)
+            if p.is_file():
+                p.unlink()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _delete_wrong_item_row(w: dict) -> None:
+    with db.tx():
+        if w.get("cut_id"):
+            db.update("question_cuts", w["cut_id"], {"structured_status": "pending", "is_selected_wrong": 0})
+        db.execute("DELETE FROM wrong_items WHERE id=?", w["id"])
+    protect = {p for p in (w.get("crop_rel_path"),) if p}
+    _unlink_unreferenced_figure(w.get("figure_rel_path"), protect)
+    _unlink_unreferenced_figure(w.get("figure_orig_rel_path"), protect)
+
+
+@router.post("/wrong-items/{wid}/figure/enhance")
+def enhance_wrong_item_figure(wid: int, body: dict = Body(default={})):
+    s = load_settings()
+    fe_conf = s.get("figure_enhance") or {}
+    mode = str(body.get("mode") or fe_conf.get("mode") or "ai_svg").strip()
+    if mode not in ("ai_svg", "ai_image", "local_clean"):
+        raise HTTPException(400, f"不支持的配图增强模式：{mode}")
+    instruction = str(body.get("instruction") or "").strip()[:500]
+    svg_engine = str(body.get("svg_engine") or "").strip() or None
+
+    dst_path: Path | None = None
+    committed = False
+    try:
+        with jobs.exclusive(f"fig:{wid}", "这道题正在重绘/增强配图，请稍候"):
+            w = db.q1("SELECT * FROM wrong_items WHERE id=?", wid)
+            if not w:
+                raise HTTPException(404, "错题记录不存在")
+
+            # 始终优先从最初原配图出发（若原题未截出配图则从整题裁剪图提取），避免反复增强累积失真
+            src_rel = None
+            if w.get("figure_orig_rel_path") and pdfutil.abs_path(w["figure_orig_rel_path"]).is_file():
+                src_rel = w["figure_orig_rel_path"]
+            elif not w.get("figure_source") and w.get("figure_rel_path") and pdfutil.abs_path(w["figure_rel_path"]).is_file():
+                src_rel = w["figure_rel_path"]
+            elif w.get("figure_rel_path") and pdfutil.abs_path(w["figure_rel_path"]).is_file():
+                src_rel = w["figure_rel_path"]
+            elif w.get("crop_rel_path") and pdfutil.abs_path(w["crop_rel_path"]).is_file():
+                src_rel = w["crop_rel_path"]
+            if not src_rel:
+                raise HTTPException(400, "缺少可用的题目图片或配图，无法重绘增强")
+
+            src_path = pdfutil.abs_path(src_rel)
+            ts = int(time.time() * 1000)
+            dst_path = FILES_DIR / "cuts" / str(w["cycle_id"]) / f"fig_w{wid}_{mode}_{ts}.png"
+
+            if mode == "local_clean":
+                meta = figure_enhance.enhance_local_clean(src_path, dst_path)
+            elif mode == "ai_svg":
+                with telemetry.track_run("配图AI矢量重绘", svg_engine or "auto", "配图AI矢量重绘", "auto", total_items=1) as run:
+                    meta = figure_enhance.enhance_ai_svg(
+                        src_path,
+                        dst_path,
+                        stem_text=w.get("stem_text") or "",
+                        subject=w.get("subject") or "数学",
+                        instruction=instruction,
+                        svg_engine=svg_engine,
+                    )
+                    run.engine = meta["engine"]
+                    run.engine_label = meta["engine_label"]
+                    run.model = meta["model"]
+                    run.record_usage(meta.get("usage") or {}, images=1)
+            else:
+                with telemetry.track_run("配图AI生图重绘", "figure_image", "配图AI生图重绘", fe_conf.get("image_model") or "image", total_items=1) as run:
+                    meta = figure_enhance.enhance_ai_image(
+                        src_path,
+                        dst_path,
+                        stem_text=w.get("stem_text") or "",
+                        subject=w.get("subject") or "数学",
+                        instruction=instruction,
+                    )
+                    run.engine = meta["engine"]
+                    run.engine_label = meta["engine_label"]
+                    run.model = meta["model"]
+                    run.record_usage(meta.get("usage") or {}, images=1)
+
+            new_rel = pdfutil.rel(dst_path)
+            with db.tx():
+                cur = db.q1("SELECT * FROM wrong_items WHERE id=?", wid)
+                if not cur:
+                    raise HTTPException(404, "错题记录在重绘期间已被删除")
+                orig_rel = cur.get("figure_orig_rel_path")
+                if not orig_rel and not cur.get("figure_source") and cur.get("figure_rel_path"):
+                    orig_rel = cur["figure_rel_path"]
+                prev_fig = cur.get("figure_rel_path")
+                db.update(
+                    "wrong_items",
+                    wid,
+                    {
+                        "figure_rel_path": new_rel,
+                        "figure_orig_rel_path": orig_rel,
+                        "figure_source": mode,
+                        "updated_at": db.now(),
+                    },
+                )
+            committed = True
+            protect = {p for p in (orig_rel, cur.get("crop_rel_path"), new_rel) if p}
+            _unlink_unreferenced_figure(prev_fig, protect)
+    except jobs.Busy as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except EngineError as exc:
+        msg = str(exc)
+        status_code = 400 if any(k in msg for k in ("未配置", "尚未填写", "尚未配置", "不是视觉对话大模型")) else 502
+        raise HTTPException(status_code, msg) from exc
+    finally:
+        if dst_path and not committed:
+            try:
+                dst_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return {
+        "item": wrong_out(db.q1("SELECT * FROM wrong_items WHERE id=?", wid)),
+        "meta": {k: v for k, v in meta.items() if k != "usage"},
+    }
+
+
+@router.post("/wrong-items/{wid}/figure/restore")
+def restore_wrong_item_figure(wid: int):
+    w = db.q1("SELECT * FROM wrong_items WHERE id=?", wid)
+    if not w:
+        raise HTTPException(404, "错题记录不存在")
+    try:
+        with jobs.exclusive(f"fig:{wid}", "这道题正在重绘/增强配图，请稍候"):
+            with db.tx():
+                cur = db.q1("SELECT * FROM wrong_items WHERE id=?", wid)
+                if not cur:
+                    raise HTTPException(404, "错题记录不存在")
+                if not cur.get("figure_source") and not cur.get("figure_orig_rel_path"):
+                    return {"item": wrong_out(cur), "restored": False}
+                prev_fig = cur.get("figure_rel_path")
+                orig_rel = cur.get("figure_orig_rel_path")
+                db.update(
+                    "wrong_items",
+                    wid,
+                    {
+                        "figure_rel_path": orig_rel,
+                        "figure_orig_rel_path": None,
+                        "figure_source": "",
+                        "updated_at": db.now(),
+                    },
+                )
+            protect = {p for p in (orig_rel, cur.get("crop_rel_path")) if p}
+            _unlink_unreferenced_figure(prev_fig, protect)
+    except jobs.Busy as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"item": wrong_out(db.q1("SELECT * FROM wrong_items WHERE id=?", wid)), "restored": True}
+
+
 @router.delete("/wrong-items/{wid}")
 def delete_wrong_item(wid: int):
     w = db.q1("SELECT * FROM wrong_items WHERE id=?", wid)
     if not w:
         raise HTTPException(404, "错题记录不存在")
-    if w.get("cut_id"):
-        db.update("question_cuts", w["cut_id"], {"structured_status": "pending", "is_selected_wrong": 0})
-    db.execute("DELETE FROM wrong_items WHERE id=?", wid)
+    _delete_wrong_item_row(w)
     return {"ok": True}
+
+
+@router.post("/wrong-items/batch-delete")
+def batch_delete_wrong_items(body: dict = Body(...)):
+    raw_ids = body.get("ids")
+    if not isinstance(raw_ids, list):
+        raise HTTPException(400, "ids 应为错题编号列表")
+    ids: list[int] = []
+    for x in raw_ids:
+        if isinstance(x, bool) or isinstance(x, float):
+            raise HTTPException(400, "ids 必须为正整数错题编号")
+        try:
+            v = int(x)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "ids 必须为正整数错题编号") from exc
+        if not 0 < v < 2**63:
+            raise HTTPException(400, "ids 必须为正整数错题编号")
+        if v not in ids:
+            ids.append(v)
+    if not ids:
+        raise HTTPException(400, "请先选择要删除的错题")
+    deleted: list[int] = []
+    for wid in ids:
+        w = db.q1("SELECT * FROM wrong_items WHERE id=?", wid)
+        if not w:
+            continue
+        _delete_wrong_item_row(w)
+        deleted.append(wid)
+    return {"ok": True, "deleted": deleted, "deleted_count": len(deleted)}

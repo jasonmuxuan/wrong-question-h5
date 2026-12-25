@@ -185,16 +185,27 @@ export function H5CollectPage() {
     const url = token ? `/api/h5/${encodeURIComponent(token)}/uploads` : `/api/cycles/${activeCycle.id}/uploads`;
     setProgress(0);
     try {
-      const res = await uploadWithProgress<{ pages?: unknown[]; pages_count?: number }>(url, fd, (pct) => setProgress(pct));
+      const res = await uploadWithProgress<{
+        pages?: unknown[];
+        pages_count?: number;
+        errors?: Array<{ name: string; reason: string }>;
+      }>(url, fd, (pct) => setProgress(pct));
       const addedCnt = res.pages_count ?? res.pages?.length ?? files.length;
       setDoneCount((c) => c + addedCnt);
       files.forEach((f) => f.preview && URL.revokeObjectURL(f.preview));
       setFiles([]);
       setNote('');
-      toast(`上传成功：新增 ${addedCnt} 页`);
+      const failed = res.errors || [];
+      if (failed.length > 0) {
+        toast(`已新增 ${addedCnt} 页，但有 ${failed.length} 个文件无法识别：${failed.map((e) => e.name).join('、')}，请重新拍照上传`, 'err');
+      } else {
+        toast(`上传成功：新增 ${addedCnt} 页`);
+      }
       qc.invalidateQueries({ queryKey: ['h5-info', token] });
       qc.invalidateQueries({ queryKey: ['cycles'] });
       qc.invalidateQueries({ queryKey: ['cycle-pages', activeCycle.id] });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '上传失败，请稍后重试', 'err');
     } finally {
       setProgress(null);
     }

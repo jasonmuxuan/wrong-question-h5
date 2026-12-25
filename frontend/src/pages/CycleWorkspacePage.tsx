@@ -6,6 +6,7 @@ import {
   BarChart3,
   Check,
   CheckSquare,
+  ChevronDown,
   Cloud,
   Copy,
   Crop,
@@ -13,11 +14,13 @@ import {
   Edit3,
   FileCode2,
   FileText,
+  Image as ImageIcon,
   Layers,
   Loader2,
   Plus,
   QrCode,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   Scissors,
   Search,
@@ -108,6 +111,10 @@ export function CycleWorkspacePage() {
   const [cycleMgrOnlyEmpty, setCycleMgrOnlyEmpty] = useState(false);
   const [checkedCycleIds, setCheckedCycleIds] = useState<number[]>([]);
   const [deletingCycles, setDeletingCycles] = useState(false);
+  const [cycleDropdownOpen, setCycleDropdownOpen] = useState(false);
+  const cycleDropdownRef = useRef<HTMLDivElement>(null);
+  const [checkedWrongIds, setCheckedWrongIds] = useState<number[]>([]);
+  const [deletingWrongs, setDeletingWrongs] = useState(false);
   const [setupPrompt, setSetupPrompt] = useState<{ reason: string; purpose: 'cut' | 'parse'; retry?: () => void } | null>(null);
 
   // 手动框选画布状态（0~1000 归一化）
@@ -287,8 +294,124 @@ export function CycleWorkspacePage() {
     const cid = activeCycle?.class_id || classesQ.data![0].id;
     const cyc = await apiPost<Cycle>('/api/cycles', { class_id: cid });
     setSelectedCycleId(cyc.id);
+    setCheckedWrongIds([]);
     toast('已新建周期');
     refreshAll();
+  };
+
+  useEffect(() => {
+    if (!cycleDropdownOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (cycleDropdownRef.current && !cycleDropdownRef.current.contains(e.target as Node)) {
+        setCycleDropdownOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCycleDropdownOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [cycleDropdownOpen]);
+
+  const isEmptyCycle = (c: Cycle) =>
+    (c.counts?.pages_count || 0) === 0 && (c.counts?.wrong_items_count || 0) === 0;
+
+  const openCycleMgr = () => {
+    setCycleDropdownOpen(false);
+    setCheckedCycleIds([]);
+    setCycleMgrSearch('');
+    setCycleMgrOnlyEmpty(false);
+    setCycleMgrOpen(true);
+  };
+
+  const selectCycle = (cid: number) => {
+    setSelectedCycleId(cid);
+    setActivePageId(null);
+    setLinkStudentId('');
+    setCheckedWrongIds([]);
+    setCycleDropdownOpen(false);
+  };
+
+  const syncAfterCycleDelete = async (deletedIds: number[]) => {
+    const allCycles = cyclesQ.data || [];
+    const remaining = allCycles.filter((c) => !deletedIds.includes(c.id));
+    setCheckedCycleIds((prev) => prev.filter((id) => !deletedIds.includes(id)));
+    if (activeCycle && deletedIds.includes(activeCycle.id)) {
+      setSelectedCycleId(remaining[0]?.id ?? null);
+      setActivePageId(null);
+      setLinkStudentId('');
+      setCheckedWrongIds([]);
+    }
+    await qc.invalidateQueries({ queryKey: ['cycles'] });
+    qc.invalidateQueries({ queryKey: ['collect-links'] });
+    qc.invalidateQueries({ queryKey: ['handouts'] });
+    qc.invalidateQueries({ queryKey: ['wrong-items'] });
+    qc.invalidateQueries({ queryKey: ['knowledge-graph'] });
+    qc.invalidateQueries({ queryKey: ['nebula-items'] });
+    qc.invalidateQueries({ queryKey: ['queue'] });
+    qc.invalidateQueries({ queryKey: ['students'] });
+    if (remaining.length === 0) {
+      setCycleMgrOpen(false);
+      setCycleDropdownOpen(false);
+    }
+  };
+
+  const handleDeleteCycleOne = async (c: Cycle) => {
+    if (deletingCycles) return;
+    const ok = window.confirm(
+      `确定删除「#${c.id} ${c.class_name || ''} · ${c.title}」吗？\n\n` +
+        `包含 ${c.counts?.pages_count || 0} 页照片、${c.counts?.selected_wrong_cuts || 0} 道已选错题、${c.counts?.wrong_items_count || 0} 道已结构化错题，删除后不可恢复，关联的云端收集链接也会自动停用。`,
+    );
+    if (!ok) return;
+    setDeletingCycles(true);
+    try {
+      const res = await apiDelete<{ ok: boolean; warnings?: string[] }>(`/api/cycles/${c.id}`);
+      await syncAfterCycleDelete([c.id]);
+      if (res?.warnings?.length) {
+        toast(`已删除 #${c.id}（部分云端链接吊销提示：${res.warnings[0]}）`, 'err');
+      } else {
+        toast(`已删除周集 #${c.id}`);
+      }
+    } finally {
+      setDeletingCycles(false);
+    }
+  };
+
+  const handleDeleteCyclesByIds = async (ids: number[], label: string) => {
+    if (deletingCycles || ids.length === 0) return;
+    const allCycles = cyclesQ.data || [];
+    const targets = allCycles.filter((c) => ids.includes(c.id));
+    const totalPages = targets.reduce((s, c) => s + (c.counts?.pages_count || 0), 0);
+    const totalWrongs = targets.reduce((s, c) => s + (c.counts?.wrong_items_count || 0), 0);
+    const ok = window.confirm(
+      `确定${label}这 ${targets.length} 条错题收集周集吗？\n\n` +
+        `合计包含 ${totalPages} 页照片、${totalWrongs} 道已结构化错题，删除后不可恢复，关联的云端链接也会一并停用。`,
+    );
+    if (!ok) return;
+    setDeletingCycles(true);
+    try {
+      const res = await apiPost<{
+        ok: boolean;
+        deleted: number[];
+        deleted_count: number;
+        failed: Array<{ id: number; error: string }>;
+        warnings: string[];
+      }>('/api/cycles/batch-delete', { ids });
+      await syncAfterCycleDelete(res.deleted || []);
+      if (res.failed?.length) {
+        toast(`已删除 ${res.deleted_count} 条，${res.failed.length} 条失败`, 'err');
+      } else if (res.warnings?.length) {
+        toast(`已删除 ${res.deleted_count} 条（云端吊销提示：${res.warnings[0]}）`, 'err');
+      } else {
+        toast(`已删除 ${res.deleted_count} 条错题收集周集`);
+      }
+    } finally {
+      setDeletingCycles(false);
+    }
   };
 
   const handleUploadWorkspace = async (fl: FileList | null) => {
@@ -454,7 +577,7 @@ export function CycleWorkspacePage() {
   return (
     <div className="space-y-4">
       {/* 顶部霓虹科技卡通控制条 */}
-      <div className="card p-4 space-y-3 relative overflow-hidden">
+      <div className="card p-4 space-y-3 relative z-20">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-cyan-400 via-blue-500 to-violet-600 flex items-center justify-center shadow-neon-blue shrink-0">
@@ -485,31 +608,112 @@ export function CycleWorkspacePage() {
           </div>
         </div>
 
-        {cyclesQ.data && cyclesQ.data.length > 0 && (
+        {cyclesQ.data && cyclesQ.data.length > 0 && (() => {
+          const allCycles = cyclesQ.data;
+          const emptyCycles = allCycles.filter(isEmptyCycle);
+          return (
           <div className="flex flex-wrap items-center gap-2 pt-1">
-            <select
-              value={activeCycle?.id || ''}
-              onChange={(e) => {
-                setSelectedCycleId(Number(e.target.value));
-                setActivePageId(null);
-                setLinkStudentId('');
-              }}
-              className="input flex-1 min-w-[210px] max-w-sm font-semibold"
-            >
-              {cyclesQ.data.map((c) => (
-                <option key={c.id} value={c.id}>
-                  #{c.id} {c.class_name} · {c.title}（{c.counts.pages_count}页 / 已选错{c.counts.selected_wrong_cuts}题）
-                </option>
-              ))}
-            </select>
+            <div ref={cycleDropdownRef} className="relative flex-1 min-w-[230px] max-w-md">
+              <button
+                type="button"
+                aria-haspopup="listbox"
+                aria-expanded={cycleDropdownOpen}
+                onClick={() => setCycleDropdownOpen((v) => !v)}
+                className="input w-full font-semibold flex items-center justify-between gap-2 text-left cursor-pointer"
+              >
+                <span className="truncate">
+                  {activeCycle
+                    ? `#${activeCycle.id} ${activeCycle.class_name} · ${activeCycle.title}（${activeCycle.counts.pages_count}页 / 已选错${activeCycle.counts.selected_wrong_cuts}题）`
+                    : '请选择错题周集'}
+                </span>
+                <ChevronDown
+                  className={`w-4 h-4 text-ink-muted shrink-0 transition-transform ${cycleDropdownOpen ? 'rotate-180' : ''}`}
+                />
+              </button>
+
+              {cycleDropdownOpen && (
+                <div
+                  role="listbox"
+                  className="absolute left-0 right-0 top-full mt-1.5 z-50 rounded-2xl border border-border-light bg-white shadow-xl overflow-hidden min-w-[320px]"
+                >
+                  <div className="max-h-72 overflow-y-auto divide-y divide-slate-100">
+                    {allCycles.map((c) => {
+                      const isCur = activeCycle?.id === c.id;
+                      const isEmpty = isEmptyCycle(c);
+                      return (
+                        <div
+                          key={c.id}
+                          role="option"
+                          aria-selected={isCur}
+                          onClick={() => selectCycle(c.id)}
+                          className={`px-3 py-2 flex items-center justify-between gap-2 cursor-pointer transition ${
+                            isCur ? 'bg-blue-50/80 text-brand' : 'hover:bg-slate-50 text-ink-primary'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1 flex items-start gap-2">
+                            <span className="w-4 h-4 mt-0.5 shrink-0 flex items-center justify-center">
+                              {isCur && <Check className="w-4 h-4 text-brand" />}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold truncate flex items-center gap-1.5">
+                                <span className="truncate">
+                                  #{c.id} {c.class_name} · {c.title}
+                                </span>
+                                {isEmpty && (
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px] font-semibold shrink-0">
+                                    空
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-ink-muted">
+                                {c.counts.pages_count}页 / 已选错{c.counts.selected_wrong_cuts}题 / 已结构化
+                                {c.counts.wrong_items_count}题
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={deletingCycles}
+                            title={`删除 #${c.id} ${c.class_name} · ${c.title}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteCycleOne(c);
+                            }}
+                            className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-rose-600 hover:bg-rose-50 border border-transparent hover:border-rose-200 transition disabled:opacity-45"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" /> 删除
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="px-3 py-2 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2 text-[11px]">
+                    {emptyCycles.length > 0 ? (
+                      <button
+                        type="button"
+                        disabled={deletingCycles}
+                        onClick={() => handleDeleteCyclesByIds(emptyCycles.map((c) => c.id), '一键清理空周集')}
+                        className="text-rose-600 hover:underline font-semibold disabled:opacity-45"
+                      >
+                        一键清理空周集 ({emptyCycles.length})
+                      </button>
+                    ) : (
+                      <span className="text-ink-muted">共 {allCycles.length} 个收集周集</span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={openCycleMgr}
+                      className="text-brand hover:underline font-semibold"
+                    >
+                      批量管理 / 搜索…
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
             <button
               type="button"
-              onClick={() => {
-                setCheckedCycleIds([]);
-                setCycleMgrSearch('');
-                setCycleMgrOnlyEmpty(false);
-                setCycleMgrOpen(true);
-              }}
+              onClick={openCycleMgr}
               title="管理或批量删除历史错题收集"
               className="btn btn-outline text-xs px-2.5 text-ink-secondary hover:text-rose-600 hover:border-rose-300"
             >
@@ -545,7 +749,8 @@ export function CycleWorkspacePage() {
               {cutBusy ? cutJob ? (cutJob.status === 'paused' ? '切题已暂停' : `正在切题，已完成 ${jobStep(cutJob)} 页`) : '正在提交…' : '立即汇总切题'}
             </button>
           </div>
-        )}
+          );
+        })()}
 
         {cutBusy && cutJob?.status !== 'paused' && (
           <div role="status" className="rounded-xl bg-blue-50 border border-blue-200 px-3 py-2 text-xs font-semibold text-brand">
@@ -1201,103 +1406,175 @@ export function CycleWorkspacePage() {
           )}
 
           {/* TAB 4: 结构化 & 错因分析 */}
-          {tab === 'wrong' && (
-            <div className="space-y-3">
-              <div className="card p-3.5 flex flex-wrap items-center justify-between gap-2">
-                <div className="text-sm font-bold flex items-center gap-2">
-                  <span>已结构化错题与错因诊断（{wrongQ.data?.length || 0} 题）</span>
-                  {(activeCycle.book_ids?.length || 0) > 0 && (
-                    <span className="px-2 py-0.5 rounded-full bg-blue-50 text-brand text-[11px] font-semibold">
-                      已对应 {activeCycle.book_ids!.length} 本教辅
-                    </span>
-                  )}
+          {tab === 'wrong' && (() => {
+            const wrongList = wrongQ.data || [];
+            const validCheckedWrongs = checkedWrongIds.filter((wid) => wrongList.some((w) => w.id === wid));
+            const allWrongsChecked = wrongList.length > 0 && validCheckedWrongs.length === wrongList.length;
+
+            const toggleWrongCheck = (wid: number) => {
+              setCheckedWrongIds((prev) => (prev.includes(wid) ? prev.filter((x) => x !== wid) : [...prev, wid]));
+            };
+
+            const syncAfterWrongDelete = (deletedIds: number[]) => {
+              setCheckedWrongIds((prev) => prev.filter((id) => !deletedIds.includes(id)));
+              qc.invalidateQueries({ queryKey: ['wrong-items', activeCycle?.id] });
+              qc.invalidateQueries({ queryKey: ['cycles'] });
+              qc.invalidateQueries({ queryKey: ['cycle-pages', activeCycle?.id] });
+              qc.invalidateQueries({ queryKey: ['knowledge-graph'] });
+              qc.invalidateQueries({ queryKey: ['nebula-items'] });
+              qc.invalidateQueries({ queryKey: ['students'] });
+            };
+
+            const handleBatchDeleteWrongs = async () => {
+              if (deletingWrongs || validCheckedWrongs.length === 0) return;
+              const ok = window.confirm(
+                `确定批量删除选中的 ${validCheckedWrongs.length} 道已结构化错题吗？\n\n` +
+                  '删除后将从错题诊断和知识星云中移除，并取消对应切题框的错题勾选（原试卷切图仍会保留）。',
+              );
+              if (!ok) return;
+              setDeletingWrongs(true);
+              try {
+                const res = await apiPost<{ ok: boolean; deleted: number[]; deleted_count: number }>(
+                  '/api/wrong-items/batch-delete',
+                  { ids: validCheckedWrongs },
+                );
+                syncAfterWrongDelete(res.deleted || validCheckedWrongs);
+                toast(`已删除 ${res.deleted_count} 道已结构化错题`);
+              } finally {
+                setDeletingWrongs(false);
+              }
+            };
+
+            return (
+              <div className="space-y-3">
+                <div className="card p-3.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-sm font-bold flex flex-wrap items-center gap-2">
+                    {wrongList.length > 0 && (
+                      <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink-secondary cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={allWrongsChecked}
+                          onChange={() =>
+                            setCheckedWrongIds(allWrongsChecked ? [] : wrongList.map((w) => w.id))
+                          }
+                          className="w-4 h-4 accent-brand rounded"
+                          aria-label="全选已结构化错题"
+                        />
+                        全选
+                      </label>
+                    )}
+                    <span>已结构化错题与错因诊断（{wrongList.length} 题）</span>
+                    {(activeCycle.book_ids?.length || 0) > 0 && (
+                      <span className="px-2 py-0.5 rounded-full bg-blue-50 text-brand text-[11px] font-semibold">
+                        已对应 {activeCycle.book_ids!.length} 本教辅
+                      </span>
+                    )}
+                    {validCheckedWrongs.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={deletingWrongs}
+                        onClick={handleBatchDeleteWrongs}
+                        className="btn bg-rose-600 hover:bg-rose-700 text-white text-xs py-1 px-2.5 disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        {deletingWrongs ? '删除中…' : `删除已选 (${validCheckedWrongs.length})`}
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      disabled={wrongList.length === 0 || !activeCycle}
+                      onClick={() => {
+                        setWrongExportStudent('__ALL__');
+                        setWrongExportOpen(true);
+                      }}
+                      className="btn btn-soft text-xs"
+                    >
+                      <FileText className="w-3.5 h-3.5" /> 排版导出 HTML / PDF
+                    </button>
+                    <a
+                      href={
+                        activeCycle && wrongList.length > 0
+                          ? `/api/cycles/${activeCycle.id}/wrong-items/mistake-report.html`
+                          : undefined
+                      }
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={(e) => {
+                        if (!activeCycle || wrongList.length === 0) e.preventDefault();
+                      }}
+                      className={`btn bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-xs ${
+                        wrongList.length === 0 ? 'opacity-50 pointer-events-none' : ''
+                      }`}
+                    >
+                      <BarChart3 className="w-3.5 h-3.5" /> 错题分析报告
+                    </a>
+                    <button
+                      disabled={wrongList.length === 0 || !activeCycle}
+                      onClick={() =>
+                        activeCycle &&
+                        setQcardTarget({
+                          title: `${activeCycle.title} · 错题原题`,
+                          source_type: 'wrong_items',
+                          cycle_id: activeCycle.id,
+                        })
+                      }
+                      className="btn btn-outline text-xs"
+                    >
+                      <FileCode2 className="w-3.5 h-3.5" /> 转成题卡 (.qcards / .json)
+                    </button>
+                    <button
+                      disabled={wrongList.length === 0}
+                      onClick={handleComposeHandout}
+                      className="btn btn-primary text-xs"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" /> 匹配教辅题目并组合排版 →
+                    </button>
+                  </div>
                 </div>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    disabled={!wrongQ.data || wrongQ.data.length === 0 || !activeCycle}
-                    onClick={() => {
-                      setWrongExportStudent('__ALL__');
-                      setWrongExportOpen(true);
-                    }}
-                    className="btn btn-soft text-xs"
-                  >
-                    <FileText className="w-3.5 h-3.5" /> 排版导出 HTML / PDF
-                  </button>
-                  <a
-                    href={
-                      activeCycle && wrongQ.data && wrongQ.data.length > 0
-                        ? `/api/cycles/${activeCycle.id}/wrong-items/mistake-report.html`
-                        : undefined
-                    }
-                    target="_blank"
-                    rel="noreferrer"
-                    onClick={(e) => {
-                      if (!activeCycle || !wrongQ.data || wrongQ.data.length === 0) e.preventDefault();
-                    }}
-                    className={`btn bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-xs ${
-                      !wrongQ.data || wrongQ.data.length === 0 ? 'opacity-50 pointer-events-none' : ''
-                    }`}
-                  >
-                    <BarChart3 className="w-3.5 h-3.5" /> 错题分析报告
-                  </a>
-                  <button
-                    disabled={!wrongQ.data || wrongQ.data.length === 0 || !activeCycle}
-                    onClick={() =>
-                      activeCycle &&
+
+                {wrongList.map((w) => (
+                  <WrongItemCard
+                    key={w.id}
+                    item={w}
+                    checked={validCheckedWrongs.includes(w.id)}
+                    onToggleCheck={() => toggleWrongCheck(w.id)}
+                    fixedTags={dictQ.data?.fixed_error_tags || dictQ.data?.error_tags || []}
+                    customTags={dictQ.data?.custom_error_tags || []}
+                    parseEngine={parseEngine}
+                    onDictChanged={() => qc.invalidateQueries({ queryKey: ['dictionaries'] })}
+                    onChanged={() => {
+                    qc.invalidateQueries({ queryKey: ['wrong-items', activeCycle?.id] });
+                    qc.invalidateQueries({ queryKey: ['students'] });
+                    qc.invalidateQueries({ queryKey: ['nebula-items'] });
+                    qc.invalidateQueries({ queryKey: ['telemetry-summary'] });
+                  }}
+                  onOpenSettings={() => navigate('/settings')}
+                    onDeleted={() => syncAfterWrongDelete([w.id])}
+                    onExportQcard={() =>
                       setQcardTarget({
-                        title: `${activeCycle.title} · 错题原题`,
+                        title: `错题原题 #${w.id}`,
                         source_type: 'wrong_items',
-                        cycle_id: activeCycle.id,
+                        wrong_item_ids: [w.id],
                       })
                     }
-                    className="btn btn-outline text-xs"
-                  >
-                    <FileCode2 className="w-3.5 h-3.5" /> 转成题卡 (.qcards / .json)
-                  </button>
-                  <button
-                    disabled={!wrongQ.data || wrongQ.data.length === 0}
-                    onClick={handleComposeHandout}
-                    className="btn btn-primary text-xs"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" /> 匹配教辅题目并组合排版 →
-                  </button>
-                </div>
+                  />
+                ))}
+
+                {wrongList.length === 0 && (
+                  <div className="card p-8 text-center text-xs text-ink-muted">
+                    请先在「② 只切题 · 选错题」页面勾选错题并点击「结构化 + 分析错因」。
+                  </div>
+                )}
               </div>
-
-              {(wrongQ.data || []).map((w) => (
-                <WrongItemCard
-                  key={w.id}
-                  item={w}
-                  fixedTags={dictQ.data?.fixed_error_tags || dictQ.data?.error_tags || []}
-                  customTags={dictQ.data?.custom_error_tags || []}
-                  parseEngine={parseEngine}
-                  onDictChanged={() => qc.invalidateQueries({ queryKey: ['dictionaries'] })}
-                  onChanged={() => qc.invalidateQueries({ queryKey: ['wrong-items', activeCycle?.id] })}
-                  onExportQcard={() =>
-                    setQcardTarget({
-                      title: `错题原题 #${w.id}`,
-                      source_type: 'wrong_items',
-                      wrong_item_ids: [w.id],
-                    })
-                  }
-                />
-              ))}
-
-              {(!wrongQ.data || wrongQ.data.length === 0) && (
-                <div className="card p-8 text-center text-xs text-ink-muted">
-                  请先在「② 只切题 · 选错题」页面勾选错题并点击「结构化 + 分析错因」。
-                </div>
-              )}
-            </div>
-          )}
+            );
+          })()}
         </>
       )}
 
       {/* 历史错题收集管理（单删 / 批量删除）弹窗 */}
       {cycleMgrOpen && (() => {
         const allCycles = cyclesQ.data || [];
-        const isEmptyCycle = (c: Cycle) =>
-          (c.counts?.pages_count || 0) === 0 && (c.counts?.wrong_items_count || 0) === 0;
         const emptyCycles = allCycles.filter(isEmptyCycle);
         const q = cycleMgrSearch.trim().toLowerCase();
         const filtered = allCycles.filter((c) => {
@@ -1315,72 +1592,8 @@ export function CycleWorkspacePage() {
           setCheckedCycleIds((prev) => (prev.includes(cid) ? prev.filter((x) => x !== cid) : [...prev, cid]));
         };
 
-        const syncAfterDelete = async (deletedIds: number[]) => {
-          const remaining = allCycles.filter((c) => !deletedIds.includes(c.id));
-          setCheckedCycleIds((prev) => prev.filter((id) => !deletedIds.includes(id)));
-          if (activeCycle && deletedIds.includes(activeCycle.id)) {
-            setSelectedCycleId(remaining[0]?.id ?? null);
-            setActivePageId(null);
-            setLinkStudentId('');
-          }
-          await qc.invalidateQueries({ queryKey: ['cycles'] });
-          qc.invalidateQueries({ queryKey: ['collect-links'] });
-          qc.invalidateQueries({ queryKey: ['handouts'] });
-          if (remaining.length === 0) setCycleMgrOpen(false);
-        };
-
-        const handleDeleteOne = async (c: Cycle) => {
-          if (deletingCycles) return;
-          const ok = window.confirm(
-            `确定删除「#${c.id} ${c.class_name || ''} · ${c.title}」吗？\n\n` +
-              `包含 ${c.counts?.pages_count || 0} 页照片、${c.counts?.selected_wrong_cuts || 0} 道已选错题、${c.counts?.wrong_items_count || 0} 道已结构化错题，删除后不可恢复，关联的云端收集链接也会自动停用。`,
-          );
-          if (!ok) return;
-          setDeletingCycles(true);
-          try {
-            const res = await apiDelete<{ ok: boolean; warnings?: string[] }>(`/api/cycles/${c.id}`);
-            await syncAfterDelete([c.id]);
-            if (res?.warnings?.length) {
-              toast(`已删除 #${c.id}（部分云端链接吊销提示：${res.warnings[0]}）`, 'err');
-            } else {
-              toast(`已删除历史周集 #${c.id}`);
-            }
-          } finally {
-            setDeletingCycles(false);
-          }
-        };
-
-        const handleBatchDelete = async () => {
-          if (deletingCycles || validChecked.length === 0) return;
-          const targets = allCycles.filter((c) => validChecked.includes(c.id));
-          const totalPages = targets.reduce((s, c) => s + (c.counts?.pages_count || 0), 0);
-          const totalWrongs = targets.reduce((s, c) => s + (c.counts?.wrong_items_count || 0), 0);
-          const ok = window.confirm(
-            `确定批量删除选中的 ${targets.length} 条历史错题收集吗？\n\n` +
-              `合计包含 ${totalPages} 页照片、${totalWrongs} 道已结构化错题，删除后不可恢复，关联的云端链接也会一并停用。`,
-          );
-          if (!ok) return;
-          setDeletingCycles(true);
-          try {
-            const res = await apiPost<{
-              ok: boolean;
-              deleted: number[];
-              deleted_count: number;
-              failed: Array<{ id: number; error: string }>;
-              warnings: string[];
-            }>('/api/cycles/batch-delete', { ids: validChecked });
-            await syncAfterDelete(res.deleted || []);
-            if (res.failed?.length) {
-              toast(`已删除 ${res.deleted_count} 条，${res.failed.length} 条失败`, 'err');
-            } else if (res.warnings?.length) {
-              toast(`已删除 ${res.deleted_count} 条（云端吊销提示：${res.warnings[0]}）`, 'err');
-            } else {
-              toast(`已批量删除 ${res.deleted_count} 条历史错题收集`);
-            }
-          } finally {
-            setDeletingCycles(false);
-          }
-        };
+        const handleDeleteOne = (c: Cycle) => handleDeleteCycleOne(c);
+        const handleBatchDelete = () => handleDeleteCyclesByIds(validChecked, '批量删除选中的');
 
         return (
           <div
@@ -1507,9 +1720,7 @@ export function CycleWorkspacePage() {
                             <button
                               type="button"
                               onClick={() => {
-                                setSelectedCycleId(c.id);
-                                setActivePageId(null);
-                                setLinkStudentId('');
+                                selectCycle(c.id);
                                 setCycleMgrOpen(false);
                               }}
                               className="btn btn-outline text-[11px] py-1 px-2"
@@ -1757,20 +1968,28 @@ function parseKps(text: string, known: string[]): string[] {
 
 function WrongItemCard({
   item,
+  checked,
+  onToggleCheck,
   fixedTags,
   customTags,
   parseEngine,
   onDictChanged,
   onChanged,
+  onDeleted,
   onExportQcard,
+  onOpenSettings,
 }: {
   item: WrongItem;
+  checked: boolean;
+  onToggleCheck: () => void;
   fixedTags: string[];
   customTags: string[];
   parseEngine: string;
   onDictChanged: () => void;
   onChanged: () => void;
+  onDeleted: () => void;
   onExportQcard: () => void;
+  onOpenSettings: () => void;
 }) {
   const [stem, setStem] = useState(item.stem_text);
   const [optionsText, setOptionsText] = useState((item.options || []).join('\n'));
@@ -1782,6 +2001,10 @@ function WrongItemCard({
   const [editingText, setEditingText] = useState(false);
   const [newTag, setNewTag] = useState('');
   const [reanalyzing, setReanalyzing] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [figBusyMode, setFigBusyMode] = useState<'' | 'ai_svg' | 'ai_image' | 'local_clean' | 'restore'>('');
+  const [figPromptOpen, setFigPromptOpen] = useState(false);
+  const [figInstruction, setFigInstruction] = useState('');
 
   useEffect(() => {
     setStem(item.stem_text);
@@ -1843,21 +2066,92 @@ function WrongItemCard({
     onChanged();
   };
 
+  const handleEnhanceFigure = async (mode: 'ai_svg' | 'ai_image' | 'local_clean') => {
+    if (figBusyMode) return;
+    setFigBusyMode(mode);
+    try {
+      const res = await apiPost<{ item: WrongItem; meta?: { summary?: string; model?: string; duration_ms?: number } }>(
+        `/api/wrong-items/${item.id}/figure/enhance`,
+        {
+          mode,
+          instruction: figInstruction.trim() || undefined,
+        },
+      );
+      const label =
+        mode === 'ai_svg' ? 'AI 矢量重绘完成' : mode === 'ai_image' ? 'AI 生图重绘完成' : '本地去红白底增强完成';
+      toast(res.meta?.summary ? `${label}：${res.meta.summary}` : label);
+      onChanged();
+    } finally {
+      setFigBusyMode('');
+    }
+  };
+
+  const handleRestoreFigure = async () => {
+    if (figBusyMode) return;
+    setFigBusyMode('restore');
+    try {
+      await apiPost(`/api/wrong-items/${item.id}/figure/restore`, {});
+      toast('已还原为原始截取配图');
+      onChanged();
+    } finally {
+      setFigBusyMode('');
+    }
+  };
+
+  const handleDelete = async () => {
+    if (deleting) return;
+    const preview = (item.stem_text || '').replace(/\s+/g, ' ').trim();
+    const snippet = preview ? `\n「${preview.slice(0, 42)}${preview.length > 42 ? '…' : ''}」` : '';
+    const ok = window.confirm(
+      `确定删除这道已结构化错题吗？\n\n${item.student_name || '未指定学生'} · ${item.qtype}${snippet}\n\n删除后将从错题诊断和知识星云中移除，并取消对应切题框的错题勾选（原试卷切图仍会保留）。`,
+    );
+    if (!ok) return;
+    setDeleting(true);
+    try {
+      await apiDelete(`/api/wrong-items/${item.id}`);
+      toast('已删除该结构化错题');
+      onDeleted();
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const extraItemTags = tags.filter((t) => !fixedTags.includes(t) && !customTags.includes(t));
   const allCustomTags = Array.from(new Set([...customTags, ...extraItemTags]));
 
   return (
     <div className="card p-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
       <div className="lg:col-span-4 space-y-2">
-        <div className="flex items-center justify-between text-xs">
-          <span className="font-bold text-ink-primary">{item.student_name || '未归属'} · {item.qtype}</span>
-          <span
-            className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-              item.status === 'confirmed' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'
-            }`}
-          >
-            {item.status === 'confirmed' ? '已确认' : '草稿可修订'}
-          </span>
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <label className="inline-flex items-center gap-2 font-bold text-ink-primary cursor-pointer min-w-0">
+            <input
+              type="checkbox"
+              checked={checked}
+              onChange={onToggleCheck}
+              className="w-4 h-4 accent-brand rounded shrink-0"
+              aria-label={`选择错题 #${item.id}`}
+            />
+            <span className="truncate">{item.student_name || '未归属'} · {item.qtype}</span>
+          </label>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span
+              className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                item.status === 'confirmed' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'
+              }`}
+            >
+              {item.status === 'confirmed' ? '已确认' : '草稿可修订'}
+            </span>
+            <button
+              type="button"
+              onClick={handleDelete}
+              disabled={deleting}
+              title="删除这道已结构化错题"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border border-rose-200 bg-rose-50/70 text-rose-600 hover:bg-rose-100 hover:border-rose-300 transition disabled:opacity-50"
+            >
+              <Trash2 className="w-3 h-3" />
+              {deleting ? '删除中…' : '删除'}
+            </button>
+          </div>
         </div>
         {item.crop_url && (
           <img
@@ -1929,6 +2223,125 @@ function WrongItemCard({
                     ))}
                 </div>
               )}
+
+              {/* 题目配图预览 + AI 重绘 / 高清增强操作区 */}
+              {(item.figure_url || item.crop_url) && (() => {
+                const srcBadge: Record<string, { label: string; cls: string }> = {
+                  ai_svg: { label: 'AI 矢量重绘', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+                  ai_image: { label: 'AI 生图重绘', cls: 'bg-violet-50 text-violet-700 border-violet-200' },
+                  local_clean: { label: '去红白底增强', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+                };
+                const badge = item.figure_source ? srcBadge[item.figure_source] : null;
+                return (
+                  <div className="rounded-xl border border-border-light bg-white p-2.5 space-y-2 mt-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-ink-secondary">
+                        <ImageIcon className="w-3.5 h-3.5 text-brand" />
+                        <span>{item.figure_url ? '题目配图' : '题目配图（暂未截取，可由 AI 从原图提取重绘）'}</span>
+                        {badge && (
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={Boolean(figBusyMode)}
+                          onClick={() => handleEnhanceFigure('ai_svg')}
+                          title="调用已配置的视觉大模型对照题干重绘纯白高清印刷配图（适合几何/函数/物理图）"
+                          className="btn btn-soft text-[11px] py-1 px-2 disabled:opacity-50"
+                        >
+                          {figBusyMode === 'ai_svg' ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Wand2 className="w-3 h-3" />
+                          )}
+                          {figBusyMode === 'ai_svg' ? '矢量重绘中…' : 'AI 矢量重绘'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(figBusyMode)}
+                          onClick={() => handleEnhanceFigure('ai_image')}
+                          title="调用单独配置的生图/图生图模型直接重绘（可在「引擎定时」页配置生图模型）"
+                          className="btn btn-outline text-[11px] py-1 px-2 text-violet-700 border-violet-200 hover:bg-violet-50 disabled:opacity-50"
+                        >
+                          {figBusyMode === 'ai_image' ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Sparkles className="w-3 h-3" />
+                          )}
+                          {figBusyMode === 'ai_image' ? '生图重绘中…' : 'AI 生图重绘'}
+                        </button>
+                        {item.figure_url && (
+                          <button
+                            type="button"
+                            disabled={Boolean(figBusyMode)}
+                            onClick={() => handleEnhanceFigure('local_clean')}
+                            title="免费离线：去除黑白卷面红笔批注、去灰阴影白底化并 2x 锐化"
+                            className="btn btn-outline text-[11px] py-1 px-2 disabled:opacity-50"
+                          >
+                            {figBusyMode === 'local_clean' ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <RefreshCw className="w-3 h-3" />
+                            )}
+                            {figBusyMode === 'local_clean' ? '增强中…' : '去红白底增强'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setFigPromptOpen((v) => !v)}
+                          className="text-[11px] font-semibold text-ink-muted hover:text-brand px-1"
+                        >
+                          {figPromptOpen ? '收起微调' : '微调要求'}
+                        </button>
+                        {(item.figure_source || item.figure_orig_url) && (
+                          <button
+                            type="button"
+                            disabled={Boolean(figBusyMode)}
+                            onClick={handleRestoreFigure}
+                            title="撤回 AI 重绘/增强，还原最初截取的配图"
+                            className="btn btn-outline text-[11px] py-1 px-2 text-ink-secondary hover:text-rose-600 disabled:opacity-50"
+                          >
+                            <RotateCcw className="w-3 h-3" /> 还原原图
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={onOpenSettings}
+                          className="text-[11px] text-ink-muted hover:text-brand underline px-1"
+                          title="前往「引擎定时」配置生图模型或重绘所用 API"
+                        >
+                          配置模型
+                        </button>
+                      </div>
+                    </div>
+
+                    {figPromptOpen && (
+                      <div className="flex gap-2">
+                        <input
+                          value={figInstruction}
+                          onChange={(e) => setFigInstruction(e.target.value)}
+                          placeholder="可选补充要求，如：补全顶点字母 A、B、C、D、E，去掉手写辅助线 DN 和红字"
+                          className="input text-xs py-1"
+                        />
+                      </div>
+                    )}
+
+                    {item.figure_url && (
+                      <div className="flex justify-center bg-slate-50/70 rounded-lg border border-border-light/70 p-2">
+                        <img
+                          src={item.figure_url}
+                          alt="题目配图"
+                          className="max-h-56 max-w-full object-contain rounded"
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               {correctAns && (
                 <div className="text-xs text-emerald-700 bg-emerald-50/70 rounded-lg px-2.5 py-1 mt-1">
                   <b>核对参考答案：</b>

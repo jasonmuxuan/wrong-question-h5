@@ -59,7 +59,7 @@ def test_full_wrong_question_h5_pipeline(tmp_path: Path):
             data={"student_name": "陈小宇", "uploader_role": "parent", "note": "第1、2题错了", "direct_wrong": "false"},
         )
     assert up1.status_code == 200
-    assert len(up1.json()["pages"]) == 1
+    assert up1.json()["ok"] is True and up1.json()["pages_count"] == 1
 
     s_img = _make_png(tmp_path / "student_single.png", color=(255, 250, 240))
     with open(s_img, "rb") as f:
@@ -69,7 +69,7 @@ def test_full_wrong_question_h5_pipeline(tmp_path: Path):
             data={"student_name": "林悦", "uploader_role": "student", "note": "辅助线想不到", "direct_wrong": "true"},
         )
     assert up2.status_code == 200
-    assert len(up2.json()["pages"]) == 1
+    assert up2.json()["ok"] is True and up2.json()["pages_count"] == 1
 
     # 4. 定时汇总触发器应自动对 pending 页面切题（不会重复切 direct_wrong 已切完的页）
     triggered = scheduler.check_due_cycles()
@@ -489,3 +489,246 @@ def test_presets_share_token_local_ollama_and_env_defaults(monkeypatch):
     assert loaded["engines"]["openai_compat"]["api_key"] == "sk-env-demo-1234567890"
     assert loaded["engines"]["openai_compat"]["base_url"] == "https://api.siliconflow.cn/v1"
     assert loaded["engines"]["openai_compat"]["model"] == "Qwen/Qwen2.5-VL-72B-Instruct"
+
+
+def test_delete_and_batch_delete_wrong_items(tmp_path):
+    from app import db
+
+    # 重置回 mock 引擎并新建测试周期
+    client.put("/api/settings", json={"default_cut_engine": "mock", "default_parse_engine": "mock"})
+    cls = client.post("/api/classes", json={"name": "删题测试班", "subject": "数学"}).json()
+    cyc = client.post("/api/cycles", json={"class_id": cls["id"], "title": "第 99 周删题测试"}).json()
+
+    img = _make_png(tmp_path / "del_wrong.png")
+    with open(img, "rb") as f:
+        up = client.post(
+            f"/api/cycles/{cyc['id']}/uploads",
+            files={"files": ("del_wrong.png", f, "image/png")},
+            data={"uploader_role": "teacher"},
+        )
+    assert up.status_code == 200
+    pages = client.get(f"/api/cycles/{cyc['id']}/pages").json()
+    pid = pages[0]["id"]
+
+    # 创建 3 个切题框并勾选错题后结构化
+    cut_ids = []
+    for i in range(3):
+        c = client.post(
+            f"/api/pages/{pid}/cuts",
+            json={"bbox": [60, 80 + i * 260, 900, 300 + i * 260], "preview_text": f"测试错题 {i + 1}", "is_selected_wrong": True},
+        ).json()
+        cut_ids.append(c["id"])
+
+    st_res = client.post(f"/api/cycles/{cyc['id']}/structure-wrong", json={})
+    assert st_res.status_code == 200 and st_res.json()["count"] == 3
+
+    wrongs = client.get(f"/api/wrong-items?cycle_id={cyc['id']}").json()
+    assert len(wrongs) == 3
+
+    # 先生成一份讲义和一条 AI 变式历史，验证删错题不会留下悬挂引用
+    handout = client.post("/api/handouts/compose", json={"cycle_id": cyc["id"], "book_ids": []}).json()
+    hi0 = next(it for it in handout["items"] if it["wrong_item_id"] == wrongs[0]["id"])
+    client.patch(f"/api/handout-items/{hi0['id']}", json={"action": "ai_variant", "apply": False})
+
+    # 1. 单题删除：恢复切题框为 pending + 未勾选，清空知识点关联，讲义/变式引用置 NULL
+    w0 = wrongs[0]
+    del_res = client.delete(f"/api/wrong-items/{w0['id']}")
+    assert del_res.status_code == 200 and del_res.json()["ok"] is True
+    assert client.delete(f"/api/wrong-items/{w0['id']}").status_code == 404
+
+    cut0 = db.q1("SELECT structured_status, is_selected_wrong FROM question_cuts WHERE id=?", w0["cut_id"])
+    assert cut0["structured_status"] == "pending"
+    assert cut0["is_selected_wrong"] == 0
+    assert db.q("SELECT * FROM wrong_item_kps WHERE wrong_item_id=?", w0["id"]) == []
+    assert db.q1("SELECT wrong_item_id FROM handout_items WHERE id=?", hi0["id"])["wrong_item_id"] is None
+    assert db.q("SELECT * FROM ai_variant_history WHERE wrong_item_id=?", w0["id"]) == []
+
+    # 2. 批量删除剩余 2 题（混入不存在 ID 时自动忽略；非法类型与越界整数返回 400）
+    assert client.post("/api/wrong-items/batch-delete", json={"ids": []}).status_code == 400
+    assert client.post("/api/wrong-items/batch-delete", json={"ids": "bad"}).status_code == 400
+    assert client.post("/api/wrong-items/batch-delete", json={"ids": [True]}).status_code == 400
+    assert client.post("/api/wrong-items/batch-delete", json={"ids": [2**63]}).status_code == 400
+
+    rem_ids = [wrongs[1]["id"], wrongs[2]["id"]]
+    b_res = client.post("/api/wrong-items/batch-delete", json={"ids": rem_ids + [999999]})
+    assert b_res.status_code == 200
+    assert b_res.json()["deleted_count"] == 2
+    assert set(b_res.json()["deleted"]) == set(rem_ids)
+    assert client.get(f"/api/wrong-items?cycle_id={cyc['id']}").json() == []
+
+
+def test_figure_enhance_and_restore(tmp_path):
+    from PIL import Image, ImageDraw
+    import pytest
+
+    from app import db, figure_enhance, pdfutil
+    from app.engines.base import EngineError
+
+    # 1. SVG 安全清洗校验（去 script / on* / foreignObject / 外部 url，拒绝 DOCTYPE）
+    dirty_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200" onload="alert(1)">'
+        "<script>alert(1)</script>"
+        "<foreignObject><body>bad</body></foreignObject>"
+        '<line x1="10" y1="10" x2="290" y2="190" stroke="#111" stroke-width="2" onclick="evil()"/>'
+        '<a href="javascript:alert(1)"><text x="20" y="30">A</text></a>'
+        "</svg>"
+    )
+    clean_svg = figure_enhance.sanitize_and_normalize_svg(dirty_svg)
+    assert "<script" not in clean_svg.lower()
+    assert "foreignobject" not in clean_svg.lower()
+    assert "onload" not in clean_svg.lower()
+    assert "onclick" not in clean_svg.lower()
+    assert 'fill="#ffffff"' in clean_svg
+    assert 'viewBox="0 0 300 200"' in clean_svg
+
+    with pytest.raises(EngineError):
+        figure_enhance.sanitize_and_normalize_svg('<!DOCTYPE svg [<!ENTITY x "y">]><svg/>')
+
+    # NaN viewBox 必须安全兜底而非崩溃
+    nan_svg = figure_enhance.sanitize_and_normalize_svg('<svg viewBox="NaN NaN NaN NaN"><line x1="0" y1="0" x2="10" y2="10"/></svg>')
+    assert 'viewBox="0 0 420 320"' in nan_svg
+
+    # 0 字节文件进 enhance_local_clean 必须报 EngineError 而非 cv2.error
+    empty_file = tmp_path / "empty.png"
+    empty_file.write_bytes(b"")
+    with pytest.raises(EngineError):
+        figure_enhance.enhance_local_clean(empty_file, tmp_path / "empty_out.png")
+
+    # 2. SSRF 防护校验（拦截回环与云元数据地址）
+    with pytest.raises(EngineError):
+        figure_enhance._validate_public_url("http://127.0.0.1:8772/api/settings")
+    with pytest.raises(EngineError):
+        figure_enhance._validate_public_url("http://169.254.169.254/latest/meta-data/")
+
+    # 3. 构造带灰底、黑线三角形与红笔批注的模拟错题配图
+    client.put("/api/settings", json={"default_cut_engine": "mock", "default_parse_engine": "mock"})
+    cls = client.post("/api/classes", json={"name": "配图增强测试班", "subject": "数学"}).json()
+    cyc = client.post("/api/cycles", json={"class_id": cls["id"], "title": "配图重绘测试周"}).json()
+
+    img_path = tmp_path / "dirty_geo.png"
+    im = Image.new("RGB", (360, 260), (205, 202, 198))
+    dr = ImageDraw.Draw(im)
+    dr.polygon([(180, 30), (50, 220), (310, 220)], outline=(25, 25, 25), width=3)
+    dr.line([(180, 30), (175, 220)], fill=(25, 25, 25), width=2)
+    # 模拟红笔批注
+    dr.line([(230, 60), (320, 120)], fill=(215, 35, 35), width=6)
+    dr.line([(230, 120), (320, 60)], fill=(215, 35, 35), width=6)
+    im.save(img_path)
+
+    with open(img_path, "rb") as f:
+        up = client.post(
+            f"/api/cycles/{cyc['id']}/uploads",
+            files={"files": ("dirty_geo.png", f, "image/png")},
+            data={"uploader_role": "teacher"},
+        )
+    assert up.status_code == 200
+    pid = client.get(f"/api/cycles/{cyc['id']}/pages").json()[0]["id"]
+    cut = client.post(
+        f"/api/pages/{pid}/cuts",
+        json={"bbox": [10, 10, 990, 990], "preview_text": "三角形几何题", "is_selected_wrong": True},
+    ).json()
+    assert client.post(f"/api/cycles/{cyc['id']}/structure-wrong", json={}).status_code == 200
+    w = client.get(f"/api/wrong-items?cycle_id={cyc['id']}").json()[0]
+    wid = w["id"]
+
+    # 绑定初始配图
+    orig_fig = pdfutil.abs_path(f"cuts/{cyc['id']}/fig_c{cut['id']}_orig.png")
+    orig_fig.parent.mkdir(parents=True, exist_ok=True)
+    im.save(orig_fig)
+    orig_rel = pdfutil.rel(orig_fig)
+    db.update("wrong_items", wid, {"figure_rel_path": orig_rel})
+
+    # 4. 本地去红白底增强
+    r_clean = client.post(f"/api/wrong-items/{wid}/figure/enhance", json={"mode": "local_clean"})
+    assert r_clean.status_code == 200
+    j_clean = r_clean.json()
+    assert j_clean["item"]["figure_source"] == "local_clean"
+    assert j_clean["item"]["figure_orig_url"] == pdfutil.file_url(orig_rel)
+    clean_fig_path = pdfutil.abs_path(db.q1("SELECT figure_rel_path FROM wrong_items WHERE id=?", wid)["figure_rel_path"])
+    assert clean_fig_path.is_file()
+    # 验证红笔像素已被显著消除且纸面变白
+    with Image.open(clean_fig_path) as cim:
+        rgb_data = list(cim.getdata())
+        red_cnt = sum(1 for r, g, b in rgb_data if r - max(g, b) > 35)
+        assert red_cnt == 0
+
+    # 验证无 OpenCV 客户环境下的纯 Pillow 兜底增强同样消除红笔且生成合法高清 PNG
+    pil_out = tmp_path / "pil_clean.png"
+    pw, ph, ptag = figure_enhance._enhance_local_clean_pillow(orig_fig, pil_out)
+    assert ptag == "pillow-clean-2x" and pw >= 360 and ph >= 260 and pil_out.is_file()
+    with Image.open(pil_out) as pim:
+        p_red = sum(1 for r, g, b in pim.getdata() if r - max(g, b) > 35)
+        assert p_red == 0
+
+    # 5. 继续用 AI 矢量重绘（mock），原图备份仍应保持为最初 orig_rel，不叠加覆盖
+    r_svg = client.post(f"/api/wrong-items/{wid}/figure/enhance", json={"mode": "ai_svg", "svg_engine": "mock"})
+    assert r_svg.status_code == 200
+    j_svg = r_svg.json()
+    assert j_svg["item"]["figure_source"] == "ai_svg"
+    assert j_svg["item"]["figure_orig_url"] == pdfutil.file_url(orig_rel)
+    assert not clean_fig_path.exists()  # 中间派生图应被清理
+
+    # 6. 一键还原原图
+    r_rest = client.post(f"/api/wrong-items/{wid}/figure/restore", json={})
+    assert r_rest.status_code == 200 and r_rest.json()["restored"] is True
+    assert r_rest.json()["item"]["figure_url"] == pdfutil.file_url(orig_rel)
+    assert r_rest.json()["item"]["figure_source"] == ""
+    assert orig_fig.is_file()
+
+    # 7. 生图独立模型配置保存（脱敏、留空不覆盖）与缺模型名返回 400
+    s1 = client.put(
+        "/api/settings",
+        json={
+            "figure_enhance": {
+                "mode": "ai_image",
+                "image_provider": "openai_chat_image",
+                "reuse_openai_auth": False,
+                "image_base_url": "https://img.example.com/v1",
+                "image_api_key": "sk-fig-secret-9999",
+                "image_model": "",
+            }
+        },
+    )
+    assert s1.status_code == 200
+    fe1 = s1.json()["figure_enhance"]
+    assert fe1["image_api_key_set"] is True
+    assert "9999" not in str(fe1)  # 不回传明文
+    assert client.post(f"/api/wrong-items/{wid}/figure/enhance", json={"mode": "ai_image"}).status_code == 400
+
+    # 留空 Key 保存时不覆盖已有 Key
+    s2 = client.put("/api/settings", json={"figure_enhance": {"image_model": "gpt-image-1", "image_api_key": ""}})
+    assert s2.status_code == 200
+    assert s2.json()["figure_enhance"]["image_api_key_set"] is True
+    assert s2.json()["figure_enhance"]["image_model"] == "gpt-image-1"
+
+    # gemini_image 复用开关与独立配置严格隔离（不静默回退）
+    from app.config import load_settings
+    cfg_reuse = load_settings()
+    cfg_reuse["engines"]["gemini_api"]["base_url"] = "https://gem-official.example.com"
+    cfg_reuse["engines"]["gemini_api"]["api_key"] = "sk-gem-main"
+    cfg_reuse["figure_enhance"].update(
+        {
+            "image_provider": "gemini_image",
+            "reuse_openai_auth": True,
+            "image_base_url": "https://stale-hidden.example.com",
+            "image_api_key": "sk-stale-hidden",
+            "image_model": "gemini-2.5-flash-image",
+        }
+    )
+    _, burl, akey, _, _ = figure_enhance._resolve_image_model_conf(cfg_reuse)
+    assert burl == "https://gem-official.example.com" and akey == "sk-gem-main"
+
+    cfg_indep = load_settings()
+    cfg_indep["figure_enhance"].update(
+        {
+            "image_provider": "gemini_image",
+            "reuse_openai_auth": False,
+            "image_base_url": "",
+            "image_api_key": "sk-indep",
+            "image_model": "gemini-2.5-flash-image",
+        }
+    )
+    with pytest.raises(EngineError):
+        figure_enhance._resolve_image_model_conf(cfg_indep)
+
+

@@ -72,6 +72,12 @@ CREATE TABLE IF NOT EXISTS collect_links(
   created_at TEXT
 );
 
+-- 本机删除过的云端链接 token：拉取时据此回执丢弃其残留提交（不认识的 token 只跳过，防多机共用密钥误删）
+CREATE TABLE IF NOT EXISTS deleted_cloud_tokens(
+  token TEXT PRIMARY KEY,
+  deleted_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS uploads(
   id INTEGER PRIMARY KEY,
   cycle_id INTEGER NOT NULL,
@@ -349,6 +355,11 @@ CREATE TRIGGER IF NOT EXISTS trg_pages_del AFTER DELETE ON pages
 BEGIN UPDATE wrong_items SET page_id=NULL WHERE page_id=OLD.id; END;
 CREATE TRIGGER IF NOT EXISTS trg_wrong_items_del_practice AFTER DELETE ON wrong_items
 BEGIN DELETE FROM student_practice WHERE wrong_item_id=OLD.id; END;
+CREATE TRIGGER IF NOT EXISTS trg_wrong_items_del_refs AFTER DELETE ON wrong_items
+BEGIN
+  UPDATE handout_items SET wrong_item_id=NULL WHERE wrong_item_id=OLD.id;
+  UPDATE ai_variant_history SET wrong_item_id=NULL WHERE wrong_item_id=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS engine_runs(
   id INTEGER PRIMARY KEY,
   task_label TEXT DEFAULT '',
@@ -447,6 +458,8 @@ MIGRATIONS = [
     ("pages", "match_status", "TEXT DEFAULT ''"),
     ("pages", "match_reason", "TEXT DEFAULT ''"),
     ("wrong_items", "page_id", "INTEGER"),
+    ("wrong_items", "figure_orig_rel_path", "TEXT"),
+    ("wrong_items", "figure_source", "TEXT DEFAULT ''"),
     ("collect_links", "student_id", "INTEGER"),
     ("collect_links", "student_name", "TEXT DEFAULT ''"),
     ("collect_links", "show_roster", "INTEGER DEFAULT 0"),

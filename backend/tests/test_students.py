@@ -156,7 +156,10 @@ def test_phone_stays_private(cls):
     cyc, _ = _cycle(cls)
     tok = client.post("/api/collect-links", json={"cycle_id": cyc}).json()["token"]
     h5 = client.get(f"/api/h5/{tok}")
-    assert "2046" not in h5.text and "李明轩（17）" in h5.text
+    assert "2046" not in h5.text and h5.json()["show_roster"] is False and h5.json()["students"] == []
+    tok_roster = client.post("/api/collect-links", json={"cycle_id": cyc, "show_roster": True}).json()["token"]
+    h5_roster = client.get(f"/api/h5/{tok_roster}")
+    assert "2046" not in h5_roster.text and "李明轩（17）" in h5_roster.text
 
 
 def test_h5_same_name_is_not_guessed(cls, tmp_path):
@@ -164,8 +167,11 @@ def test_h5_same_name_is_not_guessed(cls, tmp_path):
     tok = client.post("/api/collect-links", json={"cycle_id": cyc}).json()["token"]
     f = tmp_path / "a.png"
     Image.new("RGB", (50, 50), "red").save(f)
+    before_ids = {p["id"] for p in client.get(f"/api/cycles/{cyc}/pages").json()}
     r = client.post(f"/api/h5/{tok}/uploads", files={"files": ("a.png", f.read_bytes(), "image/png")}, data={"student_name": "李明轩"}).json()
-    assert r["pages"][0]["student_id"] is None
+    assert r["ok"] is True and r["pages_count"] == 1
+    new_pages = [p for p in client.get(f"/api/cycles/{cyc}/pages").json() if p["id"] not in before_ids]
+    assert len(new_pages) == 1 and new_pages[0]["student_id"] is None
     assert len([s for s in client.get(f"/api/students?class_id={cls}").json() if s["name"] == "李明轩"]) == 2
 
 

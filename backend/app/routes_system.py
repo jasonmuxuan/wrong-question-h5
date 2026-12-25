@@ -77,6 +77,7 @@ def put_settings(body: dict = Body(...)):
         "concurrency",
         "render_dpi",
         "weekly_schedule",
+        "figure_enhance",
         "engines",
         "public_base_url",
         "cloud_inbox",

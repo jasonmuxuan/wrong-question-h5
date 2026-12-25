@@ -184,6 +184,8 @@ export interface WrongItem {
   knowledge_points: string[];
   crop_url: string | null;
   figure_url: string | null;
+  figure_orig_url?: string | null;
+  figure_source?: string;
   handwritten_summary: string;
   correct_answer?: string;
   solution_analysis?: string;

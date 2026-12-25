@@ -215,6 +215,11 @@ def delete_cycle(cyc_id: int):
         from . import cloud_sync
 
         for lk in cloud_links:
+            db.execute(
+                "INSERT OR IGNORE INTO deleted_cloud_tokens(token, deleted_at) VALUES (?, ?)",
+                lk["token"],
+                db.now(),
+            )
             try:
                 cloud_sync.revoke_cloud_link(lk["token"])
             except Exception as exc:  # noqa: BLE001
@@ -426,6 +431,11 @@ def delete_collect_link(lid: int):
     if lk.get("is_cloud"):
         from . import cloud_sync
 
+        db.execute(
+            "INSERT OR IGNORE INTO deleted_cloud_tokens(token, deleted_at) VALUES (?, ?)",
+            lk["token"],
+            db.now(),
+        )
         try:
             cloud_sync.revoke_cloud_link(lk["token"])
         except Exception as exc:  # noqa: BLE001
@@ -693,7 +703,17 @@ def h5_upload(
         direct_wrong,
         auto_create_student=False,
     )
-    return {"ok": True, "pages_count": len(res.get("pages") or []), "skipped": res.get("skipped") or []}
+    pages = res.get("pages") or []
+    skipped = res.get("skipped") or []
+    errors = res.get("errors") or []
+    if errors and not pages:
+        raise HTTPException(422, f"文件无法识别或已损坏：{errors[0].get('reason') or errors[0].get('name')}")
+    return {
+        "ok": len(errors) == 0,
+        "pages_count": len(pages),
+        "skipped": skipped,
+        "errors": errors,
+    }
 
 
 @router.post("/cycles/{cyc_id}/uploads")

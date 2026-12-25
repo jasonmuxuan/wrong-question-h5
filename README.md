@@ -86,6 +86,8 @@ uvx --from git+https://github.com/jasonmuxuan/wrong-question-h5 wqh-server --lan
 
 ## 开发者本地源码运行
 
+> 模块结构、接口、数据库、引擎、队列、云端收集箱同步协议、测试与发版清单，见 **[开发文档（DEVELOPMENT.md）](DEVELOPMENT.md)**。
+
 ```bash
 # 后端
 cd backend

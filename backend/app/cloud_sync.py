@@ -95,12 +95,17 @@ def push_link_to_cloud(lk: dict, cyc: dict, cls: dict) -> dict:
 
 
 def revoke_cloud_link(token: str) -> None:
+    """吊销云端链接；未配置、网络失败或云端返回错误时抛 CloudSyncError，交由调用方给出警告。"""
+    url, sec = _resolve_conf()
     try:
-        url, sec = _resolve_conf()
-    except CloudSyncError:
-        return
-    with httpx.Client(timeout=10.0) as client:
-        client.post(f"{url}/api/sync/links/{token}/revoke", headers=_headers(sec))
+        with httpx.Client(timeout=10.0) as client:
+            r = client.post(f"{url}/api/sync/links/{token}/revoke", headers=_headers(sec))
+    except httpx.HTTPError as exc:
+        raise CloudSyncError(f"无法连接云端收集箱：{exc}") from exc
+    if r.status_code in (401, 403):
+        raise CloudSyncError("同步密钥错误（云端返回 401/403），链接未吊销")
+    if r.status_code >= 400:
+        raise CloudSyncError(f"云端吊销失败 ({r.status_code})：{r.text[:200]}")
 
 
 def get_status() -> dict:
@@ -123,6 +128,8 @@ def pull_pending_submissions(limit: int = 50) -> dict:
         acked_ids: list[int] = []
         pulled_count = 0
         pages_count = 0
+        discarded_count = 0
+        unknown_count = 0
         errors: list[str] = []
         total_pending = 0
         ack_succeeded = True
@@ -152,12 +159,16 @@ def pull_pending_submissions(limit: int = 50) -> dict:
                     sid = int(sub["id"])
                     token = str(sub.get("token") or "")
                     lk = db.q1("SELECT * FROM collect_links WHERE token=?", token) if token else None
-                    if not lk:
-                        errors.append(f"提交 #{sid} 对应的本地链接不存在（token={token[:8]}…），已跳过")
-                        continue
-                    cyc = db.q1("SELECT * FROM cycles WHERE id=?", int(lk["cycle_id"]))
-                    if not cyc:
-                        errors.append(f"提交 #{sid} 对应的本地周期不存在（cycle_id={lk['cycle_id']}）")
+                    cyc = db.q1("SELECT * FROM cycles WHERE id=?", int(lk["cycle_id"])) if lk else None
+                    if not lk or not cyc:
+                        if token and db.q1("SELECT token FROM deleted_cloud_tokens WHERE token=?", token):
+                            # 本机已删除该链接/周期：重试也无法入库，回执让云端不再返回，避免每轮都报“待重试”
+                            acked_ids.append(sid)
+                            discarded_count += 1
+                            _log.warning("discard cloud submission %s: link deleted locally (token=%s…)", sid, token[:8])
+                        else:
+                            # 本机不认识的链接（可能属于共用同一密钥的另一台电脑）：不回执、不算失败
+                            unknown_count += 1
                         continue
 
                     file_metas = sub.get("files") or []
@@ -276,6 +287,10 @@ def pull_pending_submissions(limit: int = 50) -> dict:
             if pulled_count > 0
             else "云端暂无新的家长提交"
         )
+        if discarded_count and ack_succeeded:
+            msg += f"；已丢弃 {discarded_count} 条（对应的本地链接或周期已删除）"
+        if unknown_count:
+            msg += f"；{unknown_count} 条属于本机没有的链接，已跳过"
         if errors:
             msg += f"；{len(errors)} 条待重试"
         _last_pull_state.update(
@@ -293,6 +308,8 @@ def pull_pending_submissions(limit: int = 50) -> dict:
             "pulled": pulled_count,
             "pages": pages_count,
             "acked": len(acked_ids) if ack_succeeded else 0,
+            "discarded": discarded_count if ack_succeeded else 0,
+            "skipped_unknown": unknown_count,
             "remaining": remaining,
             "errors": errors,
             "message": msg,

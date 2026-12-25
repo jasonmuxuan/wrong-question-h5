@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ChevronLeft, Orbit, Printer } from 'lucide-react';
-import { apiGet, apiPost, apiPut, toast } from '../api/client';
+import { ChevronLeft, Orbit, Printer, Trash2 } from 'lucide-react';
+import { apiDelete, apiGet, apiPost, apiPut, toast } from '../api/client';
 import { MathText } from '../components/MathText';
 import type { PracticeRecord, PracticeStatus, Student, WrongItem } from '../api/types';
 
@@ -16,11 +16,13 @@ const STATUS: [PracticeStatus, string, string][] = [
 export function StudentDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const stuQ = useQuery<Student>({ queryKey: ['students', 'one', id], queryFn: () => apiGet(`/api/students/${id}`) });
   const itemsQ = useQuery<Item[]>({ queryKey: ['students', 'wrong', id], queryFn: () => apiGet(`/api/students/${id}/wrong-items`) });
   const [picked, setPicked] = useState<number[]>([]);
   const [open, setOpen] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
   const s = stuQ.data;
   const items = itemsQ.data || [];
   const chosen = picked.filter((x) => items.some((i) => i.id === x));
@@ -44,6 +46,27 @@ export function StudentDetailPage() {
       navigate(`/handouts/${h.id}`);
     } catch {
       setBusy(false);
+    }
+  };
+
+  const handleDeleteWrong = async (w: Item) => {
+    if (deletingId !== null) return;
+    const preview = (w.stem_text || '').replace(/\s+/g, ' ').trim();
+    const ok = window.confirm(
+      `确定删除这道错题吗？${preview ? `\n\n「${preview.slice(0, 42)}${preview.length > 42 ? '…' : ''}」` : ''}\n\n删除后将从学生错题档案和知识星云中移除，并取消对应切题框的错题勾选。`,
+    );
+    if (!ok) return;
+    setDeletingId(w.id);
+    try {
+      await apiDelete(`/api/wrong-items/${w.id}`);
+      setPicked((prev) => prev.filter((x) => x !== w.id));
+      if (open === w.id) setOpen(null);
+      for (const k of ['students', 'wrong-items', 'cycles', 'cycle-pages', 'knowledge-graph', 'nebula-items']) {
+        qc.invalidateQueries({ queryKey: [k] });
+      }
+      toast('已删除该错题');
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -109,9 +132,20 @@ export function StudentDetailPage() {
               <div className="text-xs text-ink-muted">
                 {[w.cycle_title, w.knowledge_points.join('、'), w.error_tags.length ? `错因：${w.error_tags.join('、')}` : ''].filter(Boolean).join('，')}
               </div>
-              <button onClick={() => setOpen(open === w.id ? null : w.id)} aria-expanded={open === w.id} className="btn btn-soft text-xs">
-                举一反三{w.practice.total > 0 ? `（会了 ${w.practice.ok}/${w.practice.total}）` : ''}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button onClick={() => setOpen(open === w.id ? null : w.id)} aria-expanded={open === w.id} className="btn btn-soft text-xs">
+                  举一反三{w.practice.total > 0 ? `（会了 ${w.practice.ok}/${w.practice.total}）` : ''}
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingId === w.id}
+                  onClick={() => handleDeleteWrong(w)}
+                  className="btn btn-outline text-xs text-rose-600 hover:bg-rose-50 hover:border-rose-300 disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {deletingId === w.id ? '删除中…' : '删除错题'}
+                </button>
+              </div>
               {open === w.id && <PracticeList wid={w.id} />}
             </div>
           </div>

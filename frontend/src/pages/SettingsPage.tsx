@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, CheckCircle2, Clock, Cloud, Copy, Cpu, ExternalLink, Link2, Plug, RefreshCw, Save, Sparkles, Terminal, Wifi, Zap } from 'lucide-react';
+import { Check, CheckCircle2, Clock, Cloud, Copy, Cpu, ExternalLink, Image as ImageIcon, Link2, Plug, RefreshCw, Save, Sparkles, Terminal, Wifi, Zap } from 'lucide-react';
 import { apiGet, apiPost, apiPut, toast } from '../api/client';
 import { AutoTextarea } from '../components/AutoTextarea';
 import type { EngineInfo } from '../api/types';
@@ -48,6 +48,17 @@ interface SettingsData {
     weekday: number;
     time: string;
     auto_cut: boolean;
+  };
+  figure_enhance?: {
+    mode: 'ai_svg' | 'ai_image' | 'local_clean';
+    svg_engine: string;
+    image_provider: 'openai_edits' | 'openai_chat_image' | 'gemini_image';
+    reuse_openai_auth: boolean;
+    image_base_url: string;
+    image_api_key_set?: boolean;
+    image_api_key_masked?: string;
+    image_model: string;
+    timeout: number;
   };
   public_base_url?: string;
   cloud_inbox?: {
@@ -114,6 +125,7 @@ export function SettingsPage() {
   const [mineruToken, setMineruToken] = useState('');
   const [geminiKey, setGeminiKey] = useState('');
   const [openaiKey, setOpenaiKey] = useState('');
+  const [figImageKey, setFigImageKey] = useState('');
   const [cloudSecret, setCloudSecret] = useState('');
   const [cloudShareCode, setCloudShareCode] = useState('');
   const [cloudApplying, setCloudApplying] = useState(false);
@@ -150,6 +162,16 @@ export function SettingsPage() {
       default_parse_engine: form.default_parse_engine,
       match_threshold: Number(form.match_threshold),
       weekly_schedule: form.weekly_schedule,
+      figure_enhance: {
+        mode: form.figure_enhance?.mode || 'ai_svg',
+        svg_engine: form.figure_enhance?.svg_engine || 'auto',
+        image_provider: form.figure_enhance?.image_provider || 'openai_edits',
+        reuse_openai_auth: form.figure_enhance?.reuse_openai_auth ?? true,
+        image_base_url: form.figure_enhance?.image_base_url || '',
+        image_model: form.figure_enhance?.image_model || '',
+        timeout: Number(form.figure_enhance?.timeout || 180),
+        ...(figImageKey ? { image_api_key: figImageKey } : {}),
+      },
       public_base_url: form.public_base_url || '',
       cloud_inbox: {
         enabled: Boolean(form.cloud_inbox?.enabled),
@@ -184,6 +206,7 @@ export function SettingsPage() {
     setMineruToken('');
     setGeminiKey('');
     setOpenaiKey('');
+    setFigImageKey('');
     setCloudSecret('');
     toast('引擎与定时规则已保存');
     qc.invalidateQueries({ queryKey: ['settings'] });
@@ -1152,6 +1175,225 @@ export function SettingsPage() {
           />
         </div>
         {testResult.gemini_api && <TestBadge res={testResult.gemini_api} />}
+      </div>
+
+      {/* 题目配图 AI 重绘与高清增强配置 */}
+      <div className="card p-4 space-y-3 border-2 border-violet-200/80 bg-gradient-to-br from-white via-white to-violet-50/40">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-sm font-extrabold flex items-center gap-1.5 text-slate-900">
+              <ImageIcon className="w-4 h-4 text-violet-600" /> 题目配图 AI 重绘与高清增强
+            </div>
+            <div className="text-[11px] text-ink-muted mt-0.5">
+              用于清理试卷截图中的手写涂画、红笔批注与发灰阴影：可复用已有视觉 API 生成印刷级高清配图，也可单独配置生图模型。
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          <div>
+            <label className="font-bold text-ink-secondary">默认重绘 / 增强模式</label>
+            <select
+              value={form.figure_enhance?.mode || 'ai_svg'}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  figure_enhance: {
+                    mode: e.target.value as 'ai_svg' | 'ai_image' | 'local_clean',
+                    svg_engine: form.figure_enhance?.svg_engine || 'auto',
+                    image_provider: form.figure_enhance?.image_provider || 'openai_edits',
+                    reuse_openai_auth: form.figure_enhance?.reuse_openai_auth ?? true,
+                    image_base_url: form.figure_enhance?.image_base_url || '',
+                    image_api_key_set: form.figure_enhance?.image_api_key_set,
+                    image_api_key_masked: form.figure_enhance?.image_api_key_masked,
+                    image_model: form.figure_enhance?.image_model || '',
+                    timeout: form.figure_enhance?.timeout || 180,
+                  },
+                })
+              }
+              className="input mt-1 text-xs"
+            >
+              <option value="ai_svg">AI 矢量重绘（推荐：几何/函数/物理图，清晰无乱码）</option>
+              <option value="ai_image">AI 生图模型重绘（独立生图/图生图 API）</option>
+              <option value="local_clean">本地去红白底增强（免费离线，仅限黑白卷面）</option>
+            </select>
+          </div>
+          <div>
+            <label className="font-bold text-ink-secondary">AI 矢量重绘所用视觉模型</label>
+            <select
+              value={form.figure_enhance?.svg_engine || 'auto'}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  figure_enhance: {
+                    mode: form.figure_enhance?.mode || 'ai_svg',
+                    svg_engine: e.target.value,
+                    image_provider: form.figure_enhance?.image_provider || 'openai_edits',
+                    reuse_openai_auth: form.figure_enhance?.reuse_openai_auth ?? true,
+                    image_base_url: form.figure_enhance?.image_base_url || '',
+                    image_api_key_set: form.figure_enhance?.image_api_key_set,
+                    image_api_key_masked: form.figure_enhance?.image_api_key_masked,
+                    image_model: form.figure_enhance?.image_model || '',
+                    timeout: form.figure_enhance?.timeout || 180,
+                  },
+                })
+              }
+              className="input mt-1 text-xs"
+            >
+              <option value="auto">自动沿用已配置的视觉 API（优先 OpenAI 兼容 / Gemini）</option>
+              <option value="openai_compat">OpenAI 兼容视觉 API（{form.engines.openai_compat.model || '未填'}）</option>
+              <option value="gemini_api">Gemini API（{form.engines.gemini_api.model || '未填'}）</option>
+              <option value="tiku_agent">本地题库 Agent</option>
+              <option value="codex_cli">本地 Codex CLI</option>
+              <option value="antigravity_cli">本地 Antigravity CLI</option>
+            </select>
+          </div>
+        </div>
+
+        {/* 独立生图 / 图生图模型配置 */}
+        <div className="rounded-xl border border-violet-200/80 bg-white/90 p-3 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-bold text-ink-primary">独立生图 / 图生图模型配置（供「AI 生图重绘」按钮使用）</span>
+            <label className="inline-flex items-center gap-1.5 font-semibold text-violet-700 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={form.figure_enhance?.reuse_openai_auth ?? true}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    figure_enhance: {
+                      mode: form.figure_enhance?.mode || 'ai_svg',
+                      svg_engine: form.figure_enhance?.svg_engine || 'auto',
+                      image_provider: form.figure_enhance?.image_provider || 'openai_edits',
+                      reuse_openai_auth: e.target.checked,
+                      image_base_url: form.figure_enhance?.image_base_url || '',
+                      image_api_key_set: form.figure_enhance?.image_api_key_set,
+                      image_api_key_masked: form.figure_enhance?.image_api_key_masked,
+                      image_model: form.figure_enhance?.image_model || '',
+                      timeout: form.figure_enhance?.timeout || 180,
+                    },
+                  })
+                }
+                className="w-4 h-4 accent-violet-600 rounded"
+              />
+              复用上方已配置的 API 地址与 Key
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            <div>
+              <label className="text-[11px] font-bold text-ink-secondary">生图接口协议</label>
+              <select
+                value={form.figure_enhance?.image_provider || 'openai_edits'}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    figure_enhance: {
+                      mode: form.figure_enhance?.mode || 'ai_svg',
+                      svg_engine: form.figure_enhance?.svg_engine || 'auto',
+                      image_provider: e.target.value as 'openai_edits' | 'openai_chat_image' | 'gemini_image',
+                      reuse_openai_auth: form.figure_enhance?.reuse_openai_auth ?? true,
+                      image_base_url: form.figure_enhance?.image_base_url || '',
+                      image_api_key_set: form.figure_enhance?.image_api_key_set,
+                      image_api_key_masked: form.figure_enhance?.image_api_key_masked,
+                      image_model: form.figure_enhance?.image_model || '',
+                      timeout: form.figure_enhance?.timeout || 180,
+                    },
+                  })
+                }
+                className="input mt-1 text-xs"
+              >
+                <option value="openai_edits">OpenAI 图像编辑 (/images/edits · gpt-image-1 等)</option>
+                <option value="openai_chat_image">Chat 多模态返图 (/chat/completions · 中转站 Gemini Image / Nano Banana)</option>
+                <option value="gemini_image">Gemini 原生生图 (generateContent IMAGE)</option>
+              </select>
+            </div>
+            <div>
+              <label className="text-[11px] font-bold text-ink-secondary">生图模型名称</label>
+              <input
+                value={form.figure_enhance?.image_model || ''}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    figure_enhance: {
+                      mode: form.figure_enhance?.mode || 'ai_svg',
+                      svg_engine: form.figure_enhance?.svg_engine || 'auto',
+                      image_provider: form.figure_enhance?.image_provider || 'openai_edits',
+                      reuse_openai_auth: form.figure_enhance?.reuse_openai_auth ?? true,
+                      image_base_url: form.figure_enhance?.image_base_url || '',
+                      image_api_key_set: form.figure_enhance?.image_api_key_set,
+                      image_api_key_masked: form.figure_enhance?.image_api_key_masked,
+                      image_model: e.target.value,
+                      timeout: form.figure_enhance?.timeout || 180,
+                    },
+                  })
+                }
+                placeholder="如 gpt-image-1 / gemini-2.5-flash-image / nano-banana"
+                className="input mt-1 text-xs"
+              />
+            </div>
+          </div>
+
+          {(form.figure_enhance?.reuse_openai_auth ?? true) ? (
+            <div className="rounded-lg bg-violet-50/70 border border-violet-100 px-3 py-2 text-[11px] text-violet-900">
+              {(form.figure_enhance?.image_provider || 'openai_edits') === 'gemini_image' ? (
+                <>
+                  当前显式复用上方 <b>Gemini API</b> 凭证：地址{' '}
+                  <code className="px-1 rounded bg-white">{form.engines.gemini_api.base_url || '未填'}</code>，Key{' '}
+                  <b>{form.engines.gemini_api.api_key_set ? form.engines.gemini_api.api_key_masked : '未配置'}</b>。
+                </>
+              ) : (
+                <>
+                  当前显式复用上方 <b>OpenAI 兼容 API</b> 凭证：地址{' '}
+                  <code className="px-1 rounded bg-white">{form.engines.openai_compat.base_url || '未填'}</code>，Key{' '}
+                  <b>{form.engines.openai_compat.api_key_set ? form.engines.openai_compat.api_key_masked : '未配置'}</b>
+                  ，只需在上方填入生图模型名并保存即可。
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div>
+                <label className="text-[11px] font-bold text-ink-secondary">独立生图 API 地址 (Base URL)</label>
+                <input
+                  value={form.figure_enhance?.image_base_url || ''}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      figure_enhance: {
+                        mode: form.figure_enhance?.mode || 'ai_svg',
+                        svg_engine: form.figure_enhance?.svg_engine || 'auto',
+                        image_provider: form.figure_enhance?.image_provider || 'openai_edits',
+                        reuse_openai_auth: false,
+                        image_base_url: e.target.value,
+                        image_api_key_set: form.figure_enhance?.image_api_key_set,
+                        image_api_key_masked: form.figure_enhance?.image_api_key_masked,
+                        image_model: form.figure_enhance?.image_model || '',
+                        timeout: form.figure_enhance?.timeout || 180,
+                      },
+                    })
+                  }
+                  placeholder="https://api.example.com/v1"
+                  className="input mt-1 text-xs"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] font-bold text-ink-secondary">独立生图 API Key</label>
+                <input
+                  type="password"
+                  value={figImageKey}
+                  onChange={(e) => setFigImageKey(e.target.value)}
+                  placeholder={
+                    form.figure_enhance?.image_api_key_set
+                      ? `已配置 (${form.figure_enhance.image_api_key_masked})，留空保持不变`
+                      : '输入独立生图 API Key'
+                  }
+                  className="input mt-1 text-xs"
+                />
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* 云端家长收集箱（方案 B · 外网 24h 收图与本机同步） */}
