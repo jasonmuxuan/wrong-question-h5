@@ -9,7 +9,7 @@ import re
 from collections import defaultdict
 
 from . import pdfutil
-from .mathfmt import render, split_options, to_gddoc_html
+from .mathfmt import katex_html_assets, render, split_options, to_gddoc_html
 
 CSS = """
 :root{--ink:#0f172a;--muted:#64748b;--border:#e2e8f0;--brand:#2563eb;--brand-soft:#eff6ff;--amber:#b45309;--amber-soft:#fffbeb;--green:#15803d;--green-soft:#f0fdf4}
@@ -178,6 +178,8 @@ def render_handout_html(handout: dict, items: list[dict], teacher_default: bool 
 
     title = html.escape(handout.get("title") or "本周错题精讲与举一反三")
     subtitle = html.escape(handout.get("subtitle") or "由三端错题周集工作台自动组合排版")
+    body_html = "".join(parts)
+    katex_css, katex_js = katex_html_assets(body_html)
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -185,6 +187,7 @@ def render_handout_html(handout: dict, items: list[dict], teacher_default: bool 
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>{title}</title>
 <style>{CSS}</style>
+{katex_css}
 </head>
 <body class="{body_cls}">
 <div class="toolbar">
@@ -193,7 +196,7 @@ def render_handout_html(handout: dict, items: list[dict], teacher_default: bool 
     <button onclick="toggleMode(this)">{'当前：教师讲解版（点切学生版）' if teacher_default else '当前：学生上课版（点切教师版）'}</button>
     <button onclick="toggleDiag(this)">隐藏错因点拨</button>
     <button onclick="toggleOrig(this)">隐藏原错题</button>
-    <button class="pri" onclick="window.print()">打印 / 导出 PDF</button>
+    <button class="pri" onclick="wqhPrint()">打印 / 导出 PDF</button>
   </div>
 </div>
 <div class="paper">
@@ -202,9 +205,10 @@ def render_handout_html(handout: dict, items: list[dict], teacher_default: bool 
     <div class="sub">{subtitle}</div>
     <div class="stu-bar"><span>姓名：______________</span><span>班级：______________</span><span>日期：______________</span></div>
   </div>
-  {''.join(parts)}
+  {body_html}
 </div>
 <script>{JS}</script>
+{katex_js}
 </body>
 </html>"""
 
@@ -401,6 +405,8 @@ def render_wrong_items_html(
         else ""
     )
 
+    body_html = "".join(sections_html) if sections_html else '<div style="text-align:center;color:#64748b;padding:40px">暂无已结构化错题</div>'
+    katex_css, katex_js = katex_html_assets(body_html)
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -408,6 +414,7 @@ def render_wrong_items_html(
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>{page_title}</title>
 <style>{WRONG_PRINT_CSS}</style>
+{katex_css}
 </head>
 <body class="{' '.join(body_classes)}">
 <div class="toolbar" style="flex-wrap:wrap">
@@ -417,7 +424,7 @@ def render_wrong_items_html(
     <button onclick="toggleDiag(this)">{'隐藏错因诊断' if teacher_default else '显示错因诊断'}</button>
     <button onclick="toggleImg(this)">隐藏原题截图</button>
     {split_btn}
-    <button class="pri" onclick="window.print()">打印 / 导出 PDF</button>
+    <button class="pri" onclick="wqhPrint()">打印 / 导出 PDF</button>
   </div>
   {stu_chips}
 </div>
@@ -427,9 +434,10 @@ def render_wrong_items_html(
     <div class="sub">学科：{subject or '综合'} ｜ 重排错题共 {len(wrongs)} 题 ｜ 点击右上角「打印 / 导出 PDF」可另存为 A4 PDF</div>
     <div class="stu-bar"><span>姓名：{html.escape(student_title) if student_title else '______________'}</span><span>班级：{cls_name or '______________'}</span><span>日期：______________</span></div>
   </div>
-  {''.join(sections_html) if sections_html else '<div style="text-align:center;color:#64748b;padding:40px">暂无已结构化错题</div>'}
+  {body_html}
 </div>
 <script>{WRONG_PRINT_JS}</script>
+{katex_js}
 </body>
 </html>"""
 

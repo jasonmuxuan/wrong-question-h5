@@ -7,7 +7,7 @@ import os
 import threading
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 PORT = int(os.environ.get("WQH_PORT", "8770"))
 LAN_ENABLED = os.environ.get("WQH_LAN", "1") == "1"
 

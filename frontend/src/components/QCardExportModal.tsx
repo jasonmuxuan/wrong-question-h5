@@ -1,8 +1,21 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Clock, Copy, Download, FileCode2, History, Package, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
+import { Check, Clock, Copy, Download, Eye, FileCode2, History, Package, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
 import { apiDelete, apiGet, apiPost, toast } from '../api/client';
+import { QCardRichText } from './MathText';
 import type { EngineInfo } from '../api/types';
+
+interface ParsedQCard {
+  id: string;
+  questionNo?: string;
+  questionType?: string;
+  difficultyLevel?: string;
+  stem?: string;
+  options?: Array<{ label: string; text: string }>;
+  answer?: string[];
+  explanation?: string;
+  knowledgePoints?: string[];
+}
 
 export interface QCardExportTarget {
   title: string;
@@ -70,7 +83,7 @@ export function QCardExportModal({
     enabled: Boolean(target),
   });
 
-  const [tab, setTab] = useState<'qcards' | 'json'>('qcards');
+  const [tab, setTab] = useState<'preview' | 'qcards' | 'json'>('preview');
   const [courseName, setCourseName] = useState('');
   const [paperName, setPaperName] = useState('');
   const [handoutScope, setHandoutScope] = useState<'wrong_and_variants' | 'variants_only' | 'wrong_only'>('wrong_and_variants');
@@ -161,9 +174,28 @@ export function QCardExportModal({
     refreshHistory(sourceKey, showAllHistory).catch(() => {});
   }, [target, sourceKey, showAllHistory, refreshHistory]);
 
+  const parsedCards = useMemo<ParsedQCard[]>(() => {
+    const raw = activeRecord?.qcards_text || '';
+    if (!raw) return [];
+    const cards: ParsedQCard[] = [];
+    for (const line of raw.split('\n')) {
+      const t = line.trim();
+      if (!t) continue;
+      try {
+        const obj = JSON.parse(t);
+        if (obj?.event === 'question' && obj?.data) {
+          cards.push(obj.data as ParsedQCard);
+        }
+      } catch {
+        /* 忽略非 JSON 行 */
+      }
+    }
+    return cards;
+  }, [activeRecord?.qcards_text]);
+
   if (!target) return null;
 
-  const currentText = activeRecord ? (tab === 'qcards' ? activeRecord.qcards_text : activeRecord.json_text) : '';
+  const currentText = activeRecord ? (tab === 'json' ? activeRecord.json_text : activeRecord.qcards_text) : '';
 
   const handleLookupScope = async (nextScope: 'wrong_and_variants' | 'variants_only' | 'wrong_only') => {
     setHandoutScope(nextScope);
@@ -444,14 +476,22 @@ export function QCardExportModal({
           <div className={`${historyOpen ? 'lg:col-span-8' : 'lg:col-span-12'} flex flex-col gap-2 min-h-[240px] overflow-hidden`}>
             {/* 切换与操作栏 */}
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  onClick={() => setTab('preview')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1 ${
+                    tab === 'preview' ? 'bg-indigo-600 text-white' : 'bg-white border border-border-light text-ink-secondary'
+                  }`}
+                >
+                  <Eye className="w-3.5 h-3.5" /> 题卡渲染预览
+                </button>
                 <button
                   onClick={() => setTab('qcards')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
                     tab === 'qcards' ? 'bg-indigo-600 text-white' : 'bg-white border border-border-light text-ink-secondary'
                   }`}
                 >
-                  .qcards (JSONL 主交付)
+                  .qcards (JSONL)
                 </button>
                 <button
                   onClick={() => setTab('json')}
@@ -459,7 +499,7 @@ export function QCardExportModal({
                     tab === 'json' ? 'bg-indigo-600 text-white' : 'bg-white border border-border-light text-ink-secondary'
                   }`}
                 >
-                  .json (整包格式)
+                  .json (整包)
                 </button>
                 {activeRecord && (
                   <span className="ml-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[11px] font-bold">
@@ -496,9 +536,69 @@ export function QCardExportModal({
               </div>
             </div>
 
-            <pre className="flex-1 min-h-[220px] overflow-auto rounded-xl bg-slate-900 text-slate-100 p-3.5 text-[11.5px] font-mono leading-relaxed select-all">
-              {loading ? '正在读取题卡历史记录…' : currentText || '暂无内容，可点击「重新转换并存历史」'}
-            </pre>
+            {tab === 'preview' ? (
+              <div className="flex-1 min-h-[220px] overflow-auto rounded-xl bg-slate-50 border border-border-light p-3 space-y-3">
+                {loading ? (
+                  <div className="text-xs text-ink-muted text-center py-8">正在读取并渲染题卡…</div>
+                ) : parsedCards.length === 0 ? (
+                  <div className="text-xs text-ink-muted text-center py-8">暂无可预览题卡，可点击「重新转换并存历史」</div>
+                ) : (
+                  parsedCards.map((card, idx) => (
+                    <div key={card.id || idx} className="rounded-xl bg-white border border-border-light p-3.5 shadow-sm space-y-2">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-bold">
+                          第 {card.questionNo || idx + 1} 题
+                        </span>
+                        {card.questionType && (
+                          <span className="px-2 py-0.5 rounded-full bg-blue-50 text-brand font-semibold">
+                            {card.questionType}
+                          </span>
+                        )}
+                        {card.difficultyLevel && (
+                          <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 font-medium">
+                            {card.difficultyLevel}
+                          </span>
+                        )}
+                        {(card.knowledgePoints || []).map((kp) => (
+                          <span key={kp} className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700">
+                            {kp}
+                          </span>
+                        ))}
+                      </div>
+                      <QCardRichText html={card.stem || ''} className="text-sm text-ink-primary" />
+                      {card.options && card.options.length > 0 && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pl-1 pt-1 text-sm text-ink-primary">
+                          {card.options.map((o) => (
+                            <div key={o.label} className="flex items-baseline gap-1.5 rounded-lg bg-slate-50 px-2.5 py-1">
+                              <span className="font-bold text-indigo-700 shrink-0">{o.label}.</span>
+                              <QCardRichText html={o.text} className="inline" />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {card.answer && card.answer.length > 0 && (
+                        <div className="rounded-lg bg-emerald-50/80 border border-emerald-200 px-2.5 py-1.5 text-xs text-emerald-900 flex flex-wrap items-baseline gap-1.5">
+                          <span className="font-bold shrink-0">参考答案：</span>
+                          {card.answer.map((a, ai) => (
+                            <QCardRichText key={ai} html={a} className="inline" />
+                          ))}
+                        </div>
+                      )}
+                      {card.explanation && (
+                        <div className="rounded-lg bg-blue-50/60 border border-blue-100 px-2.5 py-1.5 text-xs text-ink-secondary">
+                          <div className="font-bold text-blue-900 mb-0.5">解题解析：</div>
+                          <QCardRichText html={card.explanation} />
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            ) : (
+              <pre className="flex-1 min-h-[220px] overflow-auto rounded-xl bg-slate-900 text-slate-100 p-3.5 text-[11.5px] font-mono leading-relaxed select-all">
+                {loading ? '正在读取题卡历史记录…' : currentText || '暂无内容，可点击「重新转换并存历史」'}
+              </pre>
+            )}
           </div>
 
           {historyOpen && (

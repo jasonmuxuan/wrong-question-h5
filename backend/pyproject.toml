@@ -1,6 +1,6 @@
 [project]
 name = "wrong-question-h5"
-version = "0.2.0"
+version = "0.3.0"
 description = "三端错题周集 H5 与举一反三讲义排版工作台"
 requires-python = ">=3.11"
 dependencies = [

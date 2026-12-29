@@ -8,7 +8,7 @@ import mimetypes
 from collections import Counter, defaultdict
 
 from . import charts, pdfutil
-from .mathfmt import render, split_options
+from .mathfmt import katex_html_assets, render, split_options
 
 
 def _img_b64(rel_path: str | None) -> str | None:
@@ -198,6 +198,10 @@ def render_mistake_analysis_report(handout: dict, items: list[dict], cycle: dict
     title = html.escape(handout.get("title") or "本周错题分析报告")
     cls_name = html.escape(handout.get("class_name") or (cycle or {}).get("class_name") or "未指定班级")
     cyc_title = html.escape(handout.get("cycle_title") or (cycle or {}).get("title") or "本周周集")
+    trows_html = "".join(trows)
+    qcards_html = "".join(qcards)
+    rems_html = "".join(rems) or "<p>暂无错因聚类。</p>"
+    katex_css, katex_js = katex_html_assets(trows_html + qcards_html + rems_html)
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -206,6 +210,7 @@ def render_mistake_analysis_report(handout: dict, items: list[dict], cycle: dict
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>{title} · 错题分析报告</title>
 <style>{MISTAKE_CSS}</style>
+{katex_css}
 </head>
 <body>
 <div class="wrap">
@@ -225,7 +230,7 @@ def render_mistake_analysis_report(handout: dict, items: list[dict], cycle: dict
       <button class="tab active" onclick="filterStu(this, '__ALL__')">全部学生（{len(wrongs)}题）</button>
       {stu_tabs}
     </div>
-    <button class="btn" onclick="window.print()">打印 / 导出 PDF</button>
+    <button class="btn" onclick="wqhPrint()">打印 / 导出 PDF</button>
   </div>
 
   <div class="kpis">
@@ -244,23 +249,24 @@ def render_mistake_analysis_report(handout: dict, items: list[dict], cycle: dict
     <h2>一、错题诊断总览表</h2>
     <table>
       <thead><tr><th style="width:8%">序号</th><th style="width:11%">学生</th><th style="width:9%">题型</th><th style="width:16%">知识点</th><th style="width:16%">手写痕迹</th><th style="width:14%">客观错因</th><th>主观错因诊断</th></tr></thead>
-      <tbody>{''.join(trows)}</tbody>
+      <tbody>{trows_html}</tbody>
     </table>
   </div>
 
   <div class="card">
     <h2>二、错题原图与主观/客观双层诊断明细</h2>
-    {''.join(qcards)}
+    {qcards_html}
   </div>
 
   <div class="card">
     <h2>三、课堂讲评与靶向纠偏建议</h2>
-    {''.join(rems) or '<p>暂无错因聚类。</p>'}
+    {rems_html}
   </div>
 
   <footer>由 错题周集 H5 工作台（融合 homework-grading-and-practice 报告规范）生成</footer>
 </div>
 <script>{MISTAKE_JS}</script>
+{katex_js}
 </body>
 </html>"""
 
@@ -448,6 +454,8 @@ def render_exam_paper_report(handout: dict, items: list[dict]) -> str:
 
     title = html.escape(handout.get("title") or "巩固组卷出卷报告")
     mode_note = "已由 AI 大模型按《命题者说》六模块深度生成" if ai_enriched else "当前展示基于题面与错因元数据的结构化初稿（可在工作台点击「AI 深度生成命题者剖析」进一步润色）"
+    panels_html = "".join(q_panels)
+    katex_css, katex_js = katex_html_assets(panels_html)
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -456,9 +464,10 @@ def render_exam_paper_report(handout: dict, items: list[dict]) -> str:
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>{title} · 出卷与命题剖析报告</title>
 <style>{EXAM_CSS}</style>
+{katex_css}
 </head>
 <body>
-<button class="toolbar" onclick="window.print()">打印 / 导出 PDF</button>
+<button class="toolbar" onclick="wqhPrint()">打印 / 导出 PDF</button>
 <div class="wrap">
   <header class="hero">
     <div class="eyebrow">EXAM PAPER &amp; SETTER ANALYSIS REPORT</div>
@@ -498,9 +507,10 @@ def render_exam_paper_report(handout: dict, items: list[dict]) -> str:
     </details>
   </section>
 
-  {''.join(q_panels)}
+  {panels_html}
 
   <div class="foot">由 错题周集 H5 工作台（融合 exam-paper-report 与 exam-setter-analysis 规范）生成</div>
 </div>
+{katex_js}
 </body>
 </html>"""

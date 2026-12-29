@@ -5,6 +5,10 @@ import json
 import re
 from pathlib import Path
 
+from PIL import Image
+
+from .. import layout_grounding, mathfmt
+
 ERROR_TAGS = [
     "概念不清",
     "记忆混淆",
@@ -37,15 +41,23 @@ class QuotaExceeded(EngineError):
 
 
 def extract_json(text: str):
-    """从模型输出里稳健提取第一个完整 JSON 对象/数组。"""
+    """从模型输出里稳健提取第一个完整 JSON 对象/数组（保护未双写反斜杠的 LaTeX 命令）。"""
     if text is None:
         raise EngineError("引擎没有返回内容")
     t = text.strip()
     m = re.search(r"```(?:json)?\s*(.+?)```", t, re.S)
     if m:
         t = m.group(1).strip()
+
+    def _loads_safe(cand: str):
+        sanitized = mathfmt.sanitize_json_latex_escapes(cand)
+        try:
+            return json.loads(sanitized)
+        except Exception:
+            return json.loads(cand)
+
     try:
-        return json.loads(t)
+        return _loads_safe(t)
     except Exception:
         pass
     for open_ch, close_ch in (("{", "}"), ("[", "]")):
@@ -70,7 +82,7 @@ def extract_json(text: str):
                     depth -= 1
                     if depth == 0:
                         try:
-                            return json.loads(t[start : i + 1])
+                            return _loads_safe(t[start : i + 1])
                         except Exception:
                             break
             start = t.find(open_ch, start + 1)
@@ -178,7 +190,13 @@ def _student(v) -> dict:
     return {"name": str(v.get("name") or "").strip()[:20], "student_no": str(v.get("student_no") or "").strip()[:30], "bbox": _bbox(v.get("bbox"))}
 
 
-COORD_RULE = "坐标一律使用相对整张图片的 0~1000 归一化 [x0,y0,x1,y1]（左上到右下）。"
+COORD_RULE = (
+    "坐标一律使用相对整张图片的 0~1000 归一化 [x0,y0,x1,y1]（顺序严格为：左上角横坐标x0、左上角纵坐标y0、右下角横坐标x1、右下角纵坐标y1，切勿写反成 [y,x,y,x]）。"
+)
+LATEX_JSON_RULE = (
+    "公式规范：所有数学公式/符号/分式/根号/方程组必须用 $...$ 包裹（禁止裸写 \\frac 或 \\begin{cases}）；"
+    "化学式/方程式用 $\\ce{...}$；在 JSON 字符串里所有 LaTeX 反斜杠必须双写（如 \\\\frac{a}{b}、\\\\begin{cases} x=1 \\\\\\\\ y=2 \\\\end{cases}）。"
+)
 
 
 class VLMBaseEngine(QuestionPipelineAdapter):
@@ -207,7 +225,11 @@ class VLMBaseEngine(QuestionPipelineAdapter):
 
     def detect_question_cuts(self, image: Path, subject: str) -> list[dict]:
         prompt = f"""你是{subject}教研助手。图片是一页学生拍照上传的作业、试卷或练习册（可能是整页多题，也可能是单道错题）。
-【重要】：不要批改对错，不要打分！你的唯一任务是把图片上可见的每一道独立题目框出来（包含题干、选项/插图以及该题对应的手写解答区）。
+【重要切题规则】：
+1. 不要批改对错，不要打分！你的唯一任务是把图片上可见的每一道**独立大题**完整框出来。
+2. 每个框必须完整包住：题号 + 完整题干 + 该题所有选项/配图 + 该题对应的手写解答区（不要切掉末尾选项、配图或手写过程）。
+3. 同一道大题内部的（1）（2）（3）小问必须合并在同一个框里，不要拆碎；页眉、页脚、卷头姓名栏、纯大题标题（如“一、选择题”）不要单独成框。
+4. 双栏排版请按「先左栏从上到下，再右栏从上到下」依次编号 seq_no。
 {NAME_RULE}
 {COORD_RULE}
 只输出 JSON：
@@ -220,15 +242,17 @@ class VLMBaseEngine(QuestionPipelineAdapter):
         for idx, it in enumerate(raw or [], 1):
             if not isinstance(it, dict):
                 continue
-            b = _bbox(it.get("bbox")) or [40.0, 40.0, 960.0, 960.0]
+            raw_b = it.get("bbox")
+            if not isinstance(raw_b, (list, tuple)) or len(raw_b) != 4:
+                continue
             out.append(
                 {
                     "seq_no": int(it.get("seq_no") or idx),
-                    "bbox": b,
+                    "bbox": list(raw_b),
                     "preview_text": str(it.get("preview_text") or f"第 {idx} 题区域")[:60],
                 }
             )
-        return out
+        return layout_grounding.refine_question_cuts(out, image)
 
     def read_student(self, image: Path) -> dict:
         data = self._ask(
@@ -242,7 +266,7 @@ class VLMBaseEngine(QuestionPipelineAdapter):
         note_hint = f"\n上传人补充备注：{note}" if note else ""
         prompt = f"""你是资深{subject}老师。图片是一道已被老师/家长/学生手动标记为「错题」的切题裁剪图（可能包含手写选项字母、圈画涂改或解题过程）。{note_hint}
 请完成以下三项任务：
-1. **题目结构化**：完整还原打印体题干（含公式用 $...$ LaTeX，如化学式写 $\\mathrm{{Na_2CO_3}}$），提取题型、选择题四个选项列表 `options`（完整保留 A/B/C/D）、1~3 个核心知识点标签，以及本题正确的标准答案 `correct_answer`。如有非手写配图，标出 `figure_bbox`（没有则 null）。
+1. **题目结构化**：完整还原打印体题干（{LATEX_JSON_RULE}），提取题型、选择题四个选项列表 `options`（完整保留 A/B/C/D）、1~3 个核心知识点标签，以及本题正确的标准答案 `correct_answer`。仅当题目确实有几何图/函数图像/坐标系/电路图/实验图/表格等非手写配图时，标出 `figure_bbox`（纯文字或公式必须填 null）。
 2. **主观错因评判 + 客观错因标签**：
    - 【重要】：本题已被标记为错题。请先根据学科知识核对本题真正的正确答案，再仔细观察图中学生手写选了哪个选项（或写了哪些步骤）。
    - 如果学生手写选中了某错误选项，请重点**根据该干扰选项的迷惑点，推理学生产生错误的主观认知原因**（例如混淆了哪两位科学家的贡献、记反了哪条性质/公式、漏看了“错误的/不正确的”关键字等）；即使图中选项看似接近或仅留有圈选痕迹，也要结合本题易错点给出明确的主观错因判断，**禁止敷衍回答“无法判断实际错因”**。
@@ -272,19 +296,27 @@ class VLMBaseEngine(QuestionPipelineAdapter):
         qt = str(d.get("qtype") or "解答题")
         real_subject = str(d.get("subject") or "").strip()
         real_subject = real_subject if real_subject in ITEM_SUBJECTS else ""
+        stem_clean = mathfmt.repair_latex_text(str(d.get("stem_text") or "（未识别出清晰题干，请人工补录）").strip())
+        opts_clean = [mathfmt.repair_latex_text(str(x).strip()) for x in (d.get("options") or []) if str(x).strip()]
+        if not opts_clean and stem_clean:
+            stem_clean, opts_clean = mathfmt.split_options(stem_clean)
+        with Image.open(cut_image) as im:
+            cw, ch = im.size
+        fig_box = layout_grounding.normalize_single_bbox(d.get("figure_bbox"), cw, ch)
+        fig_box = layout_grounding.validate_figure_bbox(fig_box, [0.0, 0.0, 1000.0, 1000.0], stem_clean)
         return {
             "subject": real_subject,
             "cross_subject_kps": _cross_kps(d.get("cross_subject_kps"), real_subject or subject),
-            "stem_text": str(d.get("stem_text") or "（未识别出清晰题干，请人工补录）").strip(),
+            "stem_text": stem_clean,
             "qtype": qt if qt in QTYPES else "解答题",
-            "options": [str(x).strip() for x in (d.get("options") or []) if str(x).strip()],
-            "correct_answer": str(d.get("correct_answer") or "").strip(),
+            "options": opts_clean,
+            "correct_answer": mathfmt.repair_latex_text(str(d.get("correct_answer") or "").strip()),
             "knowledge_points": _strs(d.get("knowledge_points"))[:4] or [f"{subject}综合"],
-            "figure_bbox": _bbox(d.get("figure_bbox")),
-            "handwritten_summary": str(d.get("handwritten_summary") or "").strip(),
+            "figure_bbox": fig_box,
+            "handwritten_summary": mathfmt.repair_latex_text(str(d.get("handwritten_summary") or "").strip()),
             "error_tags": _tags(d.get("error_tags"), allowed=ERROR_TAGS),
-            "error_analysis": str(d.get("error_analysis") or "需结合易混知识点重点排查审题与概念理解").strip(),
-            "teach_tip": str(d.get("teach_tip") or "").strip(),
+            "error_analysis": mathfmt.repair_latex_text(str(d.get("error_analysis") or "需结合易混知识点重点排查审题与概念理解").strip()),
+            "teach_tip": mathfmt.repair_latex_text(str(d.get("teach_tip") or "").strip()),
         }
 
     def read_toc(self, images: list[Path]) -> list[dict]:
@@ -310,15 +342,25 @@ class VLMBaseEngine(QuestionPipelineAdapter):
         return out
 
     def parse_book_page(self, image: Path, subject: str, page_text: str | None = None) -> list[dict]:
-        hint = f"\nPDF 参考文字层：\n{page_text[:1500]}" if page_text and page_text.strip() else ""
-        prompt = f"""图片是一页{subject}教辅书。请拆出这一页上的全部独立练习题/例题（忽略纯知识点总结和页眉页脚）。{hint}
+        hint = f"\nPDF 参考文字层（仅作校字辅助，排版位置请以图片为准）：\n{page_text[:3500]}" if page_text and page_text.strip() else ""
+        prompt = f"""图片是一页{subject}教辅书或试卷。请精确拆出这一页上的全部**独立例题/变式题/练习题**。
+【严格拆题与切框规则】：
+1. **过滤非题目内容**：彻底忽略页眉页脚、知识点梳理、概念讲解、规律方法总结、易错警示、编号小标题（如“1. 任意角的概念”“2. 象限角的集合表示”“③…④…”）。
+2. **双栏阅读顺序**：若为左右双栏教辅，按「先左栏从上到下，再右栏从上到下」输出。
+3. **选项必须完整提取**：凡是单选题/多选题，必须把全部 A/B/C/D 选项完整放入 `options` 数组（如 `["A. ...", "B. ...", "C. ...", "D. ..."]`），`stem_text` 不重复写选项。
+4. **答案与解析分离**：若本页例题下方印有【答案】/【解析】/解：，把它们写入 `answer_text` 和 `analysis_text`，**绝不要混进 `stem_text` 或 `bbox`**！
+5. **精准切框**：
+   - `bbox` 必须完整框住该题的「题号 + 完整题干 + 全部选项 + 本题配图」（严禁只框出几个字片段，严禁框进旁边的知识点或解析段落）。
+   - `figure_bbox` **仅当题目确实包含几何图形、函数图像、坐标系、数轴、阴影区域、电路/实验装置图等真实配图时填写**，且只框图形本身；纯文字、题干文本、单个分数（如 $\\frac{{5\\pi}}{{3}}$）或解析文字严禁作为配图，无真实配图必须填 `null`。
+6. {LATEX_JSON_RULE}
+{hint}
 {COORD_RULE}
 只输出 JSON：
 {{"questions":[{{
-  "label":"题号如 例1 / 变式2 / 15",
-  "stem_text":"完整题干（公式用 $...$；不含选项）",
+  "label":"题号如 【例5】 / 变式2 / 15",
+  "stem_text":"完整题干（公式用 $...$；不含选项、答案与解析）",
   "qtype":"{' / '.join(QTYPES)} 之一",
-  "options":["A. ..."],
+  "options":["A. ...", "B. ...", "C. ...", "D. ..."],
   "difficulty":3,
   "knowledge_points":["知识点"],
   "answer_text":"参考答案（若本页未附答案可填 null）",
@@ -338,6 +380,8 @@ class VLMBaseEngine(QuestionPipelineAdapter):
                 diff = max(1, min(5, int(q.get("difficulty") or 3)))
             except (TypeError, ValueError):
                 diff = 3
+            raw_bbox = q.get("bbox")
+            raw_fig = q.get("figure_bbox")
             out.append(
                 {
                     "label": str(q.get("label") or str(idx)).strip(),
@@ -348,12 +392,12 @@ class VLMBaseEngine(QuestionPipelineAdapter):
                     "knowledge_points": _strs(q.get("knowledge_points"))[:4],
                     "answer_text": str(q.get("answer_text") or "").strip(),
                     "analysis_text": str(q.get("analysis_text") or "").strip(),
-                    "bbox": _bbox(q.get("bbox")),
-                    "figure_bbox": _bbox(q.get("figure_bbox")),
+                    "bbox": list(raw_bbox) if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4 else None,
+                    "figure_bbox": list(raw_fig) if isinstance(raw_fig, (list, tuple)) and len(raw_fig) == 4 else None,
                     "chapter": str(q.get("chapter") or "").strip(),
                 }
             )
-        return out
+        return layout_grounding.postprocess_book_questions(out, image, prune_unanchored_figures=False)
 
     def generate_variant(self, wrong_item: dict, subject: str) -> dict:
         prompt = f"""你是{subject}命题老师。请针对下面这道学生错题及其错因，命制 1 道「举一反三」巩固变式题（数字、条件或情境适度变化，保持核心考点与针对该错因的防坑训练）。
@@ -372,11 +416,11 @@ class VLMBaseEngine(QuestionPipelineAdapter):
         if not isinstance(d, dict):
             d = {}
         return {
-            "stem_text": str(d.get("stem_text") or "").strip(),
+            "stem_text": mathfmt.repair_latex_text(str(d.get("stem_text") or "").strip()),
             "qtype": str(d.get("qtype") or wrong_item.get("qtype") or "解答题"),
-            "options": [str(x).strip() for x in (d.get("options") or []) if str(x).strip()],
-            "answer_text": str(d.get("answer_text") or "").strip(),
-            "analysis_text": str(d.get("analysis_text") or "").strip(),
+            "options": [mathfmt.repair_latex_text(str(x).strip()) for x in (d.get("options") or []) if str(x).strip()],
+            "answer_text": mathfmt.repair_latex_text(str(d.get("answer_text") or "").strip()),
+            "analysis_text": mathfmt.repair_latex_text(str(d.get("analysis_text") or "").strip()),
         }
 
     def generate_setter_report(self, handout_title: str, items_payload: list[dict], subject: str) -> list[dict]:

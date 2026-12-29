@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { BookOpen, CheckSquare, ChevronLeft, ChevronRight, FileCode2, FileUp, History, Search, Sparkles, Square, Trash2 } from 'lucide-react';
+import { BookOpen, CheckSquare, ChevronLeft, ChevronRight, Crop, FileCode2, FileUp, History, Image as ImageIcon, RefreshCw, Search, Sparkles, Square, Trash2, Wrench } from 'lucide-react';
 import { apiDelete, apiGet, apiPatch, apiPost, isEngineConfigError, toast, uploadWithProgress } from '../api/client';
+import { BboxEditorModal } from '../components/BboxEditorModal';
 import { MascotBot } from '../components/CartoonArt';
 import { EngineQuickSetupModal } from '../components/EngineQuickSetupModal';
-import { MathText } from '../components/MathText';
+import { MathText, splitFallbackOptions } from '../components/MathText';
 import { ConcurrencyPicker, QueuePanel } from '../components/QueuePanel';
 import { QCardExportModal, type QCardExportTarget } from '../components/QCardExportModal';
 import type { Book, BookParseBatch, BookParsedPageSummary, BookQuestion, EngineInfo } from '../api/types';
@@ -62,6 +63,9 @@ export function BooksPage() {
   const [dragOver, setDragOver] = useState(false);
   const [qcardTarget, setQcardTarget] = useState<QCardExportTarget | null>(null);
   const [setupPrompt, setSetupPrompt] = useState<{ reason: string; retry?: () => void } | null>(null);
+  const [editingBoxQ, setEditingBoxQ] = useState<BookQuestion | null>(null);
+  const [expandedCrops, setExpandedCrops] = useState<Record<number, boolean>>({});
+  const [repairingFormulas, setRepairingFormulas] = useState(false);
 
   const booksQ = useQuery<Book[]>({ queryKey: ['books'], queryFn: () => apiGet('/api/books') });
   const enginesQ = useQuery<EngineInfo[]>({ queryKey: ['engines'], queryFn: () => apiGet('/api/engines') });
@@ -211,6 +215,49 @@ export function BooksPage() {
       }
     } finally {
       setBusy('');
+    }
+  };
+
+  const handleReparsePage = async (bookId: number, pdfPage: number) => {
+    try {
+      const impact = await apiGet<{ question_count: number; verified_count: number; handout_refs: number }>(
+        `/api/books/${bookId}/pages/${pdfPage}/impact`,
+      );
+      if (impact.verified_count > 0 || impact.handout_refs > 0) {
+        const ok = window.confirm(
+          `第 ${pdfPage} 页已有 ${impact.verified_count} 题经过人工校对、${impact.handout_refs} 处被讲义引用。重拆将覆盖本页题目（已组讲义中同题号会自动重绑，其余自动保留文字快照防空白），确定继续吗？`,
+        );
+        if (!ok) return;
+      }
+      const res = await apiPost<{ job_id?: number; message?: string }>(`/api/books/${bookId}/parse`, {
+        pages: String(pdfPage),
+        force: true,
+        engine: engine || undefined,
+        async: true,
+      });
+      toast(res.job_id ? `已提交重拆第 ${pdfPage} 页` : res.message || '已提交重拆');
+      qc.invalidateQueries({ queryKey: ['queue'] });
+    } catch (err) {
+      if (isEngineConfigError(err)) {
+        setSetupPrompt({ reason: err instanceof Error ? err.message : '拆题引擎未配置' });
+      }
+    }
+  };
+
+  const handleRepairFormulas = async () => {
+    if (repairingFormulas) return;
+    setRepairingFormulas(true);
+    try {
+      const res = await apiPost<{ fixed_book_questions: number; fixed_wrong_items: number; fixed_handout_items: number }>(
+        '/api/system/repair-formulas',
+        {},
+      );
+      const total = res.fixed_book_questions + res.fixed_wrong_items + res.fixed_handout_items;
+      toast(total > 0 ? `已修复 ${total} 条历史公式/选项（教辅 ${res.fixed_book_questions} · 错题 ${res.fixed_wrong_items}）` : '全部公式均正常，无需修复');
+      qc.invalidateQueries({ queryKey: ['book-questions'] });
+      qc.invalidateQueries({ queryKey: ['wrong-items'] });
+    } finally {
+      setRepairingFormulas(false);
     }
   };
 
@@ -481,6 +528,15 @@ export function BooksPage() {
                     <FileCode2 className="w-3.5 h-3.5" /> 检索结果转题卡
                   </button>
                 )}
+                <button
+                  onClick={handleRepairFormulas}
+                  disabled={repairingFormulas}
+                  title="一键修复历史已入库题目中被损坏的公式（如 racα2、begincases、裸 \\frac）并补拆选项"
+                  className="btn btn-soft text-xs"
+                >
+                  <Wrench className={`w-3.5 h-3.5 ${repairingFormulas ? 'animate-spin' : ''}`} />
+                  {repairingFormulas ? '修复中…' : '修复历史公式'}
+                </button>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -676,56 +732,128 @@ export function BooksPage() {
               </div>
 
               <div ref={questionListRef} className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
-                {(questionsQ.data?.items || []).map((q) => (
-                  <div key={q.id} className="border border-border-light rounded-xl p-3 bg-subtle space-y-2">
-                    <div className="flex items-center justify-between text-xs">
-                      <div className="flex flex-wrap gap-1.5 items-center">
-                        {effectiveSearchScope !== 'current' && q.book_title && (
-                          <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-semibold text-[11px]">
-                            {q.book_title}
-                          </span>
-                        )}
-                        <span className="font-bold text-ink-primary">{q.label}</span>
-                        <span className="px-2 py-0.5 rounded-full bg-white border text-[11px]">P{q.pdf_page}</span>
-                        <span className="px-2 py-0.5 rounded-full bg-blue-50 text-brand text-[11px] font-semibold">{q.qtype}</span>
-                        {q.knowledge_points.map((kp) => (
-                          <span key={kp} className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[11px]">
-                            {kp}
-                          </span>
-                        ))}
+                {(questionsQ.data?.items || []).map((q) => {
+                  const fallback = q.options && q.options.length > 0 ? { stem: q.stem_text, options: q.options } : splitFallbackOptions(q.stem_text);
+                  const showCrop = Boolean(expandedCrops[q.id]);
+                  return (
+                    <div key={q.id} className="border border-border-light rounded-xl p-3 bg-subtle space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap gap-1.5 items-center">
+                          {effectiveSearchScope !== 'current' && q.book_title && (
+                            <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-semibold text-[11px]">
+                              {q.book_title}
+                            </span>
+                          )}
+                          <span className="font-bold text-ink-primary">{q.label}</span>
+                          <span className="px-2 py-0.5 rounded-full bg-white border text-[11px]">P{q.pdf_page}</span>
+                          <span className="px-2 py-0.5 rounded-full bg-blue-50 text-brand text-[11px] font-semibold">{q.qtype}</span>
+                          {q.verified && (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 text-[11px] font-semibold">已校对</span>
+                          )}
+                          {q.knowledge_points.map((kp) => (
+                            <span key={kp} className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[11px]">
+                              {kp}
+                            </span>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setEditingBoxQ(q)}
+                            title="在原页图上重新框选整题区域或题目配图"
+                            className="btn btn-outline text-[11px] py-0.5 px-2"
+                          >
+                            <Crop className="w-3 h-3" /> 修框
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleReparsePage(q.book_id, q.pdf_page)}
+                            title={`使用最新算法重新拆解第 ${q.pdf_page} 页`}
+                            className="btn btn-outline text-[11px] py-0.5 px-2"
+                          >
+                            <RefreshCw className="w-3 h-3" /> 重拆P{q.pdf_page}
+                          </button>
+                          <button
+                            onClick={() =>
+                              setQcardTarget({
+                                title: `教辅题 #${q.id} (${q.label || `P${q.pdf_page}`})`,
+                                source_type: 'book_questions',
+                                book_question_ids: [q.id],
+                              })
+                            }
+                            className="btn btn-outline text-[11px] py-0.5 px-2"
+                          >
+                            <FileCode2 className="w-3 h-3" /> 转题卡
+                          </button>
+                        </div>
                       </div>
-                      <button
-                        onClick={() =>
-                          setQcardTarget({
-                            title: `教辅题 #${q.id} (${q.label || `P${q.pdf_page}`})`,
-                            source_type: 'book_questions',
-                            book_question_ids: [q.id],
-                          })
-                        }
-                        className="btn btn-outline text-[11px] py-0.5 px-2 shrink-0"
-                      >
-                        <FileCode2 className="w-3 h-3" /> 转题卡
-                      </button>
-                    </div>
-                    <div className="text-sm text-ink-primary">
-                      <MathText text={q.stem_text} />
-                    </div>
-                    {q.crop_url && (
-                      <img
-                        src={q.crop_url}
-                        alt={q.label}
-                        loading="lazy"
-                        decoding="async"
-                        className="max-h-40 rounded-lg border bg-white object-contain"
-                      />
-                    )}
-                    {q.answer_text && (
-                      <div className="text-xs text-emerald-700">
-                        答案：<MathText text={q.answer_text} />
+
+                      <div className="text-sm text-ink-primary leading-relaxed">
+                        <MathText text={fallback.stem} />
                       </div>
-                    )}
-                  </div>
-                ))}
+
+                      {fallback.options.length > 0 && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pl-1 text-sm text-ink-primary">
+                          {fallback.options.map((opt, oi) => (
+                            <div key={oi} className="rounded-lg bg-white/90 border border-border-light/80 px-2.5 py-1">
+                              <MathText text={opt} />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {q.figure_url && (
+                        <div className="space-y-1">
+                          <div className="text-[11px] text-emerald-700 font-semibold flex items-center gap-1">
+                            <ImageIcon className="w-3 h-3" /> 题目配图
+                          </div>
+                          <img
+                            src={q.figure_url}
+                            alt={`${q.label}配图`}
+                            loading="lazy"
+                            decoding="async"
+                            className="max-h-44 rounded-lg border bg-white object-contain"
+                          />
+                        </div>
+                      )}
+
+                      {q.crop_url && (
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() => setExpandedCrops((prev) => ({ ...prev, [q.id]: !prev[q.id] }))}
+                            className="text-[11px] text-ink-muted hover:text-brand font-semibold underline-offset-2 hover:underline"
+                          >
+                            {showCrop ? '收起原页切图对照' : '查看原页切图对照'}
+                          </button>
+                          {showCrop && (
+                            <img
+                              src={q.crop_url}
+                              alt={q.label}
+                              loading="lazy"
+                              decoding="async"
+                              className="mt-1.5 max-h-48 rounded-lg border bg-white object-contain"
+                            />
+                          )}
+                        </div>
+                      )}
+
+                      {q.answer_text && (
+                        <div className="text-xs text-emerald-700">
+                          答案：<MathText text={q.answer_text} />
+                        </div>
+                      )}
+                      {q.analysis_text && (
+                        <details className="text-xs text-ink-secondary">
+                          <summary className="cursor-pointer font-semibold text-brand hover:underline">查看解析</summary>
+                          <div className="mt-1 rounded-lg bg-white/80 border border-border-light p-2 leading-relaxed">
+                            <MathText text={q.analysis_text} />
+                          </div>
+                        </details>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
 
               {totalPages > 1 && (
@@ -799,6 +927,15 @@ export function BooksPage() {
         </div>
       </div>
 
+      <BboxEditorModal
+        question={editingBoxQ}
+        onClose={() => setEditingBoxQ(null)}
+        onSave={async (qid, patch) => {
+          await apiPatch(`/api/book-questions/${qid}`, patch);
+          toast('已重新裁剪并保存');
+          qc.invalidateQueries({ queryKey: ['book-questions'] });
+        }}
+      />
       <QCardExportModal target={qcardTarget} onClose={() => setQcardTarget(null)} />
       <EngineQuickSetupModal
         open={Boolean(setupPrompt)}

@@ -6,10 +6,8 @@ import re
 import threading
 from pathlib import Path
 
+from .. import layout_grounding
 from .base import QuestionPipelineAdapter, _bbox
-
-_Q_START_RE = re.compile(r"^\s*(?:第\s*\d+\s*题(?!\s*[图表])|例\s*\d+|变式\s*\d+|\d{1,2}\s*(?:[\.、．](?!\d)|[\)）]))")
-_OPT_LINE_RE = re.compile(r"^\s*([A-D])\s*[\.．、\)]\s*(.+)$")
 
 _conv_lock = threading.Lock()
 _converter = None
@@ -89,108 +87,11 @@ def _extract_layout_blocks(path: Path) -> tuple[list[dict], list[dict]]:
         if nb:
             pics.append({"bbox": nb, "xc": (nb[0] + nb[2]) / 2.0, "y0": nb[1], "y1": nb[3]})
 
-    # 识别是否双栏排版：若左右半区均存在足够窄块且很少跨越中线，则按左栏->右栏排序
-    narrow = [t for t in texts if (t["bbox"][2] - t["bbox"][0]) < 480]
-    left_cnt = sum(1 for t in narrow if t["bbox"][2] <= 525)
-    right_cnt = sum(1 for t in narrow if t["bbox"][0] >= 475)
-    mid_crossing = sum(1 for t in texts if t["bbox"][0] < 440 and t["bbox"][2] > 560)
-    two_col = len(narrow) >= 6 and left_cnt >= 3 and right_cnt >= 3 and mid_crossing <= 2
-
-    def _inside_any_pic(b: list[float]) -> bool:
-        xc, yc = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
-        return any(p["bbox"][0] - 8 <= xc <= p["bbox"][2] + 8 and p["bbox"][1] - 8 <= yc <= p["bbox"][3] + 8 for p in pics)
-
-    def _sort_key(t: dict):
-        if two_col:
-            col = 0 if t["xc"] < 500 else 1
-            return (col, t["y0"], t["bbox"][0])
-        return (0, t["y0"], t["bbox"][0])
-
-    texts.sort(key=_sort_key)
-    for t in texts:
-        t["col"] = (0 if t["xc"] < 500 else 1) if two_col else 0
-        t["in_pic"] = _inside_any_pic(t["bbox"])
-    for p in pics:
-        p["col"] = (0 if p["xc"] < 500 else 1) if two_col else 0
     return texts, pics
 
 
 def _group_into_questions(texts: list[dict], pics: list[dict], subject: str) -> list[dict]:
-    groups: list[dict] = []
-    cur: dict | None = None
-    for blk in texts:
-        txt = blk["text"]
-        starts_new = (not blk.get("in_pic")) and bool(_Q_START_RE.match(txt))
-        col_changed = cur is not None and cur["col"] != blk["col"]
-        if cur is None or starts_new or col_changed:
-            if cur is not None:
-                groups.append(cur)
-            cur = {"col": blk["col"], "texts": [txt], "boxes": [blk["bbox"]], "pics": []}
-        else:
-            cur["texts"].append(txt)
-            cur["boxes"].append(blk["bbox"])
-    if cur is not None:
-        groups.append(cur)
-
-    # 将独立配图归属到同一栏、纵坐标紧邻/包含的题目组
-    for pic in pics:
-        best_g = None
-        best_dist = 1e9
-        for g in groups:
-            if g["col"] != pic["col"]:
-                continue
-            gy0 = min(b[1] for b in g["boxes"])
-            gy1 = max(b[3] for b in g["boxes"])
-            if gy0 - 15 <= pic["y0"] <= gy1 + 140:
-                dist = abs((gy0 + gy1) / 2 - (pic["y0"] + pic["y1"]) / 2)
-                if dist < best_dist:
-                    best_dist = dist
-                    best_g = g
-        if best_g is not None:
-            best_g["pics"].append(pic["bbox"])
-            best_g["boxes"].append(pic["bbox"])
-
-    out = []
-    for idx, g in enumerate(groups, 1):
-        boxes = g["boxes"]
-        merged_box = [
-            round(min(b[0] for b in boxes), 1),
-            round(min(b[1] for b in boxes), 1),
-            round(max(b[2] for b in boxes), 1),
-            round(max(b[3] for b in boxes), 1),
-        ]
-        lines = g["texts"]
-        opts = []
-        stem_lines = []
-        for ln in lines:
-            if _OPT_LINE_RE.match(ln):
-                opts.append(ln)
-            else:
-                stem_lines.append(ln)
-        stem = "\n".join(stem_lines).strip() or "\n".join(lines).strip()
-        fig_box = None
-        if g["pics"]:
-            fig_box = [
-                round(min(b[0] for b in g["pics"]), 1),
-                round(min(b[1] for b in g["pics"]), 1),
-                round(max(b[2] for b in g["pics"]), 1),
-                round(max(b[3] for b in g["pics"]), 1),
-            ]
-        qtype = "选择题" if (opts or "A." in stem or "A．" in stem) else ("填空题" if "____" in stem else "解答题")
-        out.append(
-            {
-                "seq_no": idx,
-                "label": f"题 {idx}",
-                "bbox": merged_box,
-                "figure_bbox": fig_box,
-                "preview_text": stem[:55],
-                "stem_text": stem,
-                "options": opts,
-                "qtype": qtype,
-                "knowledge_points": [f"{subject}同步训练"],
-            }
-        )
-    return out
+    return layout_grounding.group_layout_blocks(texts, pics, subject)
 
 
 class DoclingEngine(QuestionPipelineAdapter):
@@ -221,9 +122,11 @@ class DoclingEngine(QuestionPipelineAdapter):
         texts, pics = _extract_layout_blocks(image)
         grouped = _group_into_questions(texts, pics, subject)
         self.last_usage = {"model": self.model_display(), "input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
-        if not grouped:
+        raw = [{"seq_no": g["seq_no"], "bbox": g["bbox"], "preview_text": g["preview_text"]} for g in grouped]
+        refined = layout_grounding.refine_question_cuts(raw, image)
+        if not refined:
             return [{"seq_no": 1, "bbox": [30.0, 30.0, 970.0, 970.0], "preview_text": f"[{subject}] 整图区域"}]
-        return [{"seq_no": g["seq_no"], "bbox": g["bbox"], "preview_text": g["preview_text"]} for g in grouped]
+        return refined
 
     def parse_book_page(self, image: Path, subject: str, page_text: str | None = None) -> list[dict]:
         texts, pics = _extract_layout_blocks(image)
@@ -237,8 +140,8 @@ class DoclingEngine(QuestionPipelineAdapter):
                 "options": g["options"],
                 "difficulty": 3,
                 "knowledge_points": g["knowledge_points"],
-                "answer_text": "",
-                "analysis_text": "",
+                "answer_text": g.get("answer_text") or "",
+                "analysis_text": g.get("analysis_text") or "",
                 "bbox": g["bbox"],
                 "figure_bbox": g["figure_bbox"],
                 "chapter": "",

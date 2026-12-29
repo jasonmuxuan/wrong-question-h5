@@ -229,8 +229,11 @@ export interface BookQuestion {
   knowledge_points: string[];
   answer_text: string;
   analysis_text: string;
+  bbox?: [number, number, number, number] | null;
+  figure_bbox?: [number, number, number, number] | null;
   crop_url: string | null;
   figure_url: string | null;
+  page_url?: string;
   chapter: string;
   verified: boolean;
 }

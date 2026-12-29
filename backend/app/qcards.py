@@ -14,7 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from . import db, matching, pdfutil, telemetry
+from . import db, matching, mathfmt, pdfutil, telemetry
 from .engines import get_engine
 
 COURSES_WHITELIST: list[dict[str, str]] = [
@@ -305,21 +305,17 @@ def infer_course(
 
 
 def _inline_to_html(text: str) -> str:
-    """将单行文本与 $..$/$$..$$/\\(..\\)/\\[..\\] 公式转为 v1.4.6 规范 span。"""
-    s = (text or "").replace("\r\n", "\n")
+    """将单行文本与 $..$/$$..$$/\\(..\\)/\\[..\\] 公式转为 v1.4.6 规范 span（先修复历史损坏与裸 LaTeX）。"""
+    s = mathfmt.repair_latex_text((text or "").replace("\r\n", "\n"))
     parts: list[str] = []
-    pos = 0
-    for m in _MATH_RE.finditer(s):
-        if m.start() > pos:
-            parts.append(html.escape(s[pos : m.start()], quote=False))
-        is_display = m.group(1) is not None or m.group(4) is not None
-        latex = (m.group(1) or m.group(2) or m.group(3) or m.group(4) or "").strip()
-        dtype = "display-math" if is_display else "inline-math"
-        esc_latex = html.escape(latex, quote=True)
-        parts.append(f'<span data-latex="{esc_latex}" data-type="{dtype}"></span>')
-        pos = m.end()
-    if pos < len(s):
-        parts.append(html.escape(s[pos:], quote=False))
+    for kind, content, is_display in mathfmt.iter_math_segments(s):
+        if kind == "math":
+            latex = content.strip()
+            dtype = "display-math" if is_display else "inline-math"
+            esc_latex = html.escape(latex, quote=True)
+            parts.append(f'<span data-latex="{esc_latex}" data-type="{dtype}"></span>')
+        else:
+            parts.append(html.escape(content, quote=False))
     return "".join(parts)
 
 

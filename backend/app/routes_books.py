@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import secrets
 import shutil
 import tempfile
 from datetime import datetime
@@ -11,7 +12,7 @@ from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from PIL import Image, ImageOps
 
-from . import db, matching, pdfutil, telemetry, workqueue
+from . import db, layout_grounding, matching, mathfmt, pdfutil, telemetry, workqueue
 from .config import CACHE_DIR, FILES_DIR, load_settings
 from .engines import get_engine
 from .engines.base import EngineError, QuotaExceeded
@@ -372,34 +373,64 @@ def _mark_page(bid: int, pno: int, status: str, error: str, count: int) -> None:
     )
 
 
-def _parse_one_page(b: dict, pno: int, eng, run) -> int:
-    """识别一页并入库，返回题数。题目、索引、页状态一次提交，中途失败不留半页。"""
+def _ensure_book_page_image(b: dict, pno: int) -> Path:
     pdf_path = pdfutil.abs_path(b["rel_path"])
     dpi = int(load_settings().get("render_dpi", 160))
     pimg = CACHE_DIR / "books" / str(b["id"]) / f"p{pno:04d}_{dpi}.png"
     if not pimg.exists():
         pdfutil.render_pdf_page(pdf_path, pno - 1, pimg, dpi=dpi)
-    txt = pdfutil.page_text(pdf_path, pno - 1) if b.get("has_text_layer") else ""
+    return pimg
+
+
+def _parse_one_page(b: dict, pno: int, eng, run) -> int:
+    """识别一页并入库，返回题数。题目、索引、页状态一次提交，中途失败不留半页。"""
+    pdf_path = pdfutil.abs_path(b["rel_path"])
+    pimg = _ensure_book_page_image(b, pno)
+    page_layout = pdfutil.extract_page_layout(pdf_path, pno - 1) if b.get("has_text_layer") else None
+    txt = (page_layout or {}).get("reading_text") or ""
     qs = eng.parse_book_page(pimg, b.get("subject") or "数学", txt)
+    qs = layout_grounding.postprocess_book_questions(qs, pimg, page_layout=page_layout)
     run.record_usage(eng.last_usage, images=1)
     if not db.q1("SELECT id FROM books WHERE id=? AND sha256 IS ?", b["id"], b["sha256"]):  # 编号会复用，比对内容
         raise EngineError("这份文件已被删除")
+    tag = secrets.token_hex(3)
     rows = []
     for qno, q in enumerate(qs, 1):
         crop_rel = fig_rel = None
         if q.get("bbox"):
-            cdst = FILES_DIR / "crops" / str(b["id"]) / f"p{pno}_q{qno}.png"
+            cdst = FILES_DIR / "crops" / str(b["id"]) / f"p{pno}_q{qno}_{tag}.png"
             pdfutil.crop_bbox(pimg, q["bbox"], cdst)
             crop_rel = pdfutil.rel(cdst)
         if q.get("figure_bbox"):
-            fdst = FILES_DIR / "crops" / str(b["id"]) / f"p{pno}_q{qno}_fig.png"
+            fdst = FILES_DIR / "crops" / str(b["id"]) / f"p{pno}_q{qno}_fig_{tag}.png"
             pdfutil.crop_bbox(pimg, q["figure_bbox"], fdst, pad=6)
             fig_rel = pdfutil.rel(fdst)
         rows.append((q, crop_rel, fig_rel))
+    old_files: list[str] = []
     with db.tx():
-        for old in db.q("SELECT id FROM book_questions WHERE book_id=? AND pdf_page=?", b["id"], pno):
+        old_rows = db.q(
+            "SELECT id, label, stem_text, options, answer_text, analysis_text, crop_rel_path, figure_rel_path "
+            "FROM book_questions WHERE book_id=? AND pdf_page=?",
+            b["id"],
+            pno,
+        )
+        old_by_id = {r["id"]: r for r in old_rows}
+        ref_items = []
+        if old_by_id:
+            placeholders = ",".join("?" * len(old_by_id))
+            ref_items = db.q(
+                f"SELECT id, book_question_id, custom_stem, custom_options, custom_answer, custom_analysis "
+                f"FROM handout_items WHERE book_question_id IN ({placeholders})",
+                *old_by_id.keys(),
+            )
+        for old in old_rows:
             matching.unindex_question(old["id"])
+            if old.get("crop_rel_path"):
+                old_files.append(old["crop_rel_path"])
+            if old.get("figure_rel_path"):
+                old_files.append(old["figure_rel_path"])
         db.execute("DELETE FROM book_questions WHERE book_id=? AND pdf_page=?", b["id"], pno)
+        new_by_label: dict[str, int] = {}
         for q, crop_rel, fig_rel in rows:
             qid = db.insert(
                 "book_questions",
@@ -424,7 +455,35 @@ def _parse_one_page(b: dict, pno: int, eng, run) -> int:
                 },
             )
             matching.index_question(qid, q["stem_text"], q.get("knowledge_points") or [], q.get("chapter") or "")
+            lbl_key = (q.get("label") or "").strip()
+            if lbl_key and lbl_key not in new_by_label:
+                new_by_label[lbl_key] = qid
+        # 保护已有讲义引用：同题号自动重绑新题，否则保留快照避免讲义出现空白题
+        for hi in ref_items:
+            old_q = old_by_id.get(hi["book_question_id"])
+            if not old_q:
+                continue
+            matched_new = new_by_label.get((old_q.get("label") or "").strip())
+            if matched_new:
+                db.update("handout_items", hi["id"], {"book_question_id": matched_new})
+            else:
+                db.update(
+                    "handout_items",
+                    hi["id"],
+                    {
+                        "book_question_id": None,
+                        "custom_stem": hi.get("custom_stem") or old_q.get("stem_text") or "",
+                        "custom_options": hi.get("custom_options") or old_q.get("options") or [],
+                        "custom_answer": hi.get("custom_answer") or old_q.get("answer_text") or "",
+                        "custom_analysis": hi.get("custom_analysis") or old_q.get("analysis_text") or "",
+                    },
+                )
         _mark_page(b["id"], pno, "done", "", len(rows))
+    for rp in old_files:
+        try:
+            pdfutil.abs_path(rp).unlink(missing_ok=True)
+        except OSError:
+            pass
     return len(rows)
 
 
@@ -611,6 +670,27 @@ def search_book_questions(
     return {"total": total, "items": [bq_out(r) for r in items]}
 
 
+@router.get("/books/{bid}/pages/{pdf_page}/impact")
+def book_page_reparse_impact(bid: int, pdf_page: int):
+    """查询强制重拆单页前的影响范围（已人工校对题数、被讲义引用的题数）。"""
+    _book(bid)
+    qrows = db.q("SELECT id, verified FROM book_questions WHERE book_id=? AND pdf_page=?", bid, pdf_page)
+    qids = [r["id"] for r in qrows]
+    verified_cnt = sum(1 for r in qrows if r.get("verified"))
+    handout_refs = 0
+    if qids:
+        row = db.q1(
+            f"SELECT COUNT(*) n FROM handout_items WHERE book_question_id IN ({','.join('?' * len(qids))})",
+            *qids,
+        )
+        handout_refs = int((row or {}).get("n") or 0)
+    return {
+        "question_count": len(qids),
+        "verified_count": verified_cnt,
+        "handout_refs": handout_refs,
+    }
+
+
 @router.patch("/book-questions/{qid}")
 def patch_book_question(qid: int, body: dict = Body(...)):
     q = db.q1("SELECT * FROM book_questions WHERE id=?", qid)
@@ -618,7 +698,70 @@ def patch_book_question(qid: int, body: dict = Body(...)):
         raise HTTPException(404, "教辅题不存在")
     allowed = {"label", "stem_text", "qtype", "options", "difficulty", "knowledge_points", "answer_text", "analysis_text", "chapter", "verified"}
     patch = {k: v for k, v in body.items() if k in allowed}
+    for k in ("stem_text", "answer_text", "analysis_text"):
+        if k in patch and isinstance(patch[k], str):
+            patch[k] = mathfmt.repair_latex_text(patch[k])
+    if "options" in patch and isinstance(patch["options"], list):
+        patch["options"] = [mathfmt.repair_latex_text(str(o).strip()) for o in patch["options"] if str(o).strip()]
+
+    old_files: list[str] = []
+    b = None
+    pimg = None
+
+    def _get_page_img() -> Path:
+        nonlocal b, pimg
+        if pimg is None:
+            b = _book(q["book_id"])
+            pimg = _ensure_book_page_image(b, int(q["pdf_page"]))
+        return pimg
+
+    if "bbox" in body:
+        raw_b = body["bbox"]
+        if raw_b is None:
+            patch["bbox"] = None
+            patch["crop_rel_path"] = None
+            if q.get("crop_rel_path"):
+                old_files.append(q["crop_rel_path"])
+        elif isinstance(raw_b, list) and len(raw_b) == 4:
+            nb = [round(max(0.0, min(1000.0, float(v))), 1) for v in raw_b]
+            if nb[2] > nb[0] and nb[3] > nb[1]:
+                src = _get_page_img()
+                tag = secrets.token_hex(3)
+                cdst = FILES_DIR / "crops" / str(q["book_id"]) / f"p{q['pdf_page']}_q{qid}_{tag}.png"
+                pdfutil.crop_bbox(src, nb, cdst)
+                patch["bbox"] = nb
+                patch["crop_rel_path"] = pdfutil.rel(cdst)
+                patch.setdefault("verified", 1)
+                if q.get("crop_rel_path"):
+                    old_files.append(q["crop_rel_path"])
+
+    if "figure_bbox" in body:
+        raw_fb = body["figure_bbox"]
+        if raw_fb is None:
+            patch["figure_bbox"] = None
+            patch["figure_rel_path"] = None
+            patch.setdefault("verified", 1)
+            if q.get("figure_rel_path"):
+                old_files.append(q["figure_rel_path"])
+        elif isinstance(raw_fb, list) and len(raw_fb) == 4:
+            nfb = [round(max(0.0, min(1000.0, float(v))), 1) for v in raw_fb]
+            if nfb[2] > nfb[0] and nfb[3] > nfb[1]:
+                src = _get_page_img()
+                tag = secrets.token_hex(3)
+                fdst = FILES_DIR / "crops" / str(q["book_id"]) / f"p{q['pdf_page']}_q{qid}_fig_{tag}.png"
+                pdfutil.crop_bbox(src, nfb, fdst, pad=6)
+                patch["figure_bbox"] = nfb
+                patch["figure_rel_path"] = pdfutil.rel(fdst)
+                patch.setdefault("verified", 1)
+                if q.get("figure_rel_path"):
+                    old_files.append(q["figure_rel_path"])
+
     db.update("book_questions", qid, patch)
+    for rp in old_files:
+        try:
+            pdfutil.abs_path(rp).unlink(missing_ok=True)
+        except OSError:
+            pass
     nq = db.q1("SELECT * FROM book_questions WHERE id=?", qid)
     matching.index_question(qid, nq["stem_text"], nq.get("knowledge_points") or [], nq.get("chapter") or "")
     return bq_out(nq)

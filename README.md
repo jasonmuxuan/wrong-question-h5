@@ -1,6 +1,38 @@
-# 错题周集与举一反三排版工作台（wrong-question-h5）
+# 错题星航 · 错题周集与举一反三排版工作台（wrong-question-h5）
+
+<p align="center">
+  <img src="https://img.shields.io/badge/%E5%BE%AE%E4%BF%A1%E8%81%94%E7%B3%BB-guoduai01-07C160?style=for-the-badge&logo=wechat&logoColor=white" alt="微信号 guoduai01" />
+  <a href="https://github.com/jasonmuxuan/wrong-question-h5/releases/latest">
+    <img src="https://img.shields.io/github/v/release/jasonmuxuan/wrong-question-h5?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&style=for-the-badge&color=2563EB" alt="最新版本" />
+  </a>
+</p>
 
 面向 **家长 / 学生 / 老师** 三端 H5 采集、定时周期汇总、只切题选错、错题结构化与错因分析、教辅 PDF 拆题匹配、上课讲义组合排版、题卡（`.qcards` / `.json`）转换与 **WorkBuddy MCP** 接入的全流程工作台。
+
+---
+
+## 💬 联系作者 / 进群交流与技术支持
+
+> [!IMPORTANT]
+> ### 🔥 微信联系 / 进群交流 / 反馈建议
+> ## 微信号：`guoduai01`（点击右侧复制按钮直接复制）
+> 遇到安装部署、引擎配置、教辅拆题、公式排版或新版本使用问题，欢迎扫码或直接添加微信号 **`guoduai01`** 联系交流！
+
+<div align="center">
+  <img src="./assets/wechat-qr.jpg" alt="作者微信二维码（微信号：guoduai01）" width="240" />
+  <br />
+  <h3>👆 微信扫码添加 · 微信号：<code>guoduai01</code> 👆</h3>
+</div>
+
+---
+
+## 🚀 最新更新（`v0.3.0`）
+
+- **公式渲染全面升级（对齐题卡 KaTeX + mhchem 规范）**：前端与离线导出 HTML（上课讲义、错题重排卷、错题分析报告、出卷报告）全链路切换 **KaTeX + mhchem** 离线渲染（完整内联 20 个 `.woff2` 字体，零外网依赖、打印 PDF 无错位）；从 JSON 提取状态机到渲染层彻底根治 `begincases`、`racα2` / `-↑racα2` 及裸 `\frac` 露出源码问题；「转题卡」弹窗新增所见即所得「**题卡渲染预览**」标签页；教辅页提供「**修复历史公式**」一键清洗历史入库数据。
+- **切题与教辅拆题精准度全面提升**：新增统一版面定位与坐标系纠偏引擎，支持整页级坐标归一化与 Gemini `[y,x,y,x]` 轴序反转检测、双栏教辅与 `【例5】`/`【变式2】` 精准识别、自动过滤知识点标题并分离【答案】/【解析】出题框、原生文字层 PDF 物理坐标保守回锚 + 双层扫描 OCR 伪文字层熔断、自动过滤纯文本/单公式假配图。
+- **教辅题卡交互与重框闭环**：补全展示选择题 A/B/C/D 选项，区分「题目配图」与可折叠「原页切图对照」，新增可视化「**修框**」重裁弹窗（支持一键清除误切配图）与单页「**重拆P{n}**」（自动保护已有讲义引用防空白）。
+
+---
 
 ## 核心能力（无自动批改）
 
@@ -104,3 +136,9 @@ npm install && npm run dev   # http://localhost:5174（代理 /api -> 8770）
 在「引擎定时 → 本机算力自动读取与连接」中，可读取 `~/.tikuagent/agent` 的题库 Agent 模型与登录。选择支持图片的模型后点「设为默认算力」，同时用于切题、错题结构化和教辅拆题；「测试连通」会保存当前模型选择再执行真实请求。模型调用禁用工具、扩展、MCP 和技能，不复制 Key；失败会报错，不回退 Mock。默认命令为 `~/.local/bin/pi`，其他安装位置可调整 `data/settings.json` 的 `engines.tiku_agent.command`、`agent_dir`。
 
 本机验收（2026-12-06）：发现 27 个模型，`gpt-6.2-sol` 真实连通通过；合成图片上传 → 切题 → 选错 → 正确答案与错因分析，以及合成 PDF 教辅拆题均通过。16 项回归测试、前端构建和独立只读审校通过。尚未逐一实测全部模型或真实学生批次。
+
+---
+
+<div align="center">
+  <b>💬 需要帮助、反馈建议或进群交流？添加作者微信：<code>guoduai01</code></b>
+</div>

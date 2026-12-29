@@ -14,7 +14,7 @@ import pymupdf
 from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import FileResponse
 
-from . import db, jobs, matching, pdfutil, telemetry, workqueue
+from . import db, jobs, matching, mathfmt, pdfutil, telemetry, workqueue
 from .config import DATA_DIR, FILES_DIR, LAN_ENABLED, PORT, VERSION, load_settings, public_settings, save_settings
 from .engines import EngineError, ERROR_TAGS, QTYPES, ROLES, SUBJECTS, discover_local_cli_engines, get_engine, list_engines
 from .engines.remote import _is_local_url
@@ -801,3 +801,73 @@ def seed_demo():
             )
 
     return {"ok": True, "class_id": cls_id, "cycle_id": cyc_id}
+
+
+@router.post("/system/repair-formulas")
+def repair_historical_formulas():
+    """幂等修复数据库中历史损坏的公式（\\x0crac、\\x08egin、cases 单斜杠换行、裸 LaTeX 及遗漏拆分的选项）。"""
+    fixed_bq = 0
+    fixed_wi = 0
+    fixed_hi = 0
+
+    with db.tx():
+        for r in db.q("SELECT id, stem_text, options, answer_text, analysis_text, qtype, knowledge_points, chapter FROM book_questions"):
+            stem = mathfmt.repair_latex_text(r.get("stem_text") or "")
+            opts = [mathfmt.repair_latex_text(str(o)) for o in (r.get("options") or [])]
+            qtype = r.get("qtype") or ""
+            if not opts and stem:
+                ns, no = mathfmt.split_options(stem)
+                if no:
+                    stem, opts = ns, no
+                    if qtype in ("", "解答题", "计算题"):
+                        qtype = "选择题"
+            ans = mathfmt.repair_latex_text(r.get("answer_text") or "")
+            ana = mathfmt.repair_latex_text(r.get("analysis_text") or "")
+            if (
+                stem != (r.get("stem_text") or "")
+                or opts != (r.get("options") or [])
+                or ans != (r.get("answer_text") or "")
+                or ana != (r.get("analysis_text") or "")
+                or qtype != (r.get("qtype") or "")
+            ):
+                db.update(
+                    "book_questions",
+                    r["id"],
+                    {"stem_text": stem, "options": opts, "answer_text": ans, "analysis_text": ana, "qtype": qtype},
+                )
+                matching.index_question(r["id"], stem, r.get("knowledge_points") or [], r.get("chapter") or "")
+                fixed_bq += 1
+
+        for r in db.q("SELECT id, stem_text, options, correct_answer, solution_analysis, error_analysis, teach_tip, handwritten_summary FROM wrong_items"):
+            patch: dict = {}
+            for k in ("stem_text", "correct_answer", "solution_analysis", "error_analysis", "teach_tip", "handwritten_summary"):
+                old = r.get(k) or ""
+                new = mathfmt.repair_latex_text(old)
+                if new != old:
+                    patch[k] = new
+            old_opts = r.get("options") or []
+            new_opts = [mathfmt.repair_latex_text(str(o)) for o in old_opts]
+            if new_opts != old_opts:
+                patch["options"] = new_opts
+            if patch:
+                db.update("wrong_items", r["id"], patch)
+                fixed_wi += 1
+
+        for r in db.q("SELECT id, custom_stem, custom_options, custom_answer, custom_analysis FROM handout_items"):
+            patch = {}
+            for k in ("custom_stem", "custom_answer", "custom_analysis"):
+                old = r.get(k) or ""
+                if old:
+                    new = mathfmt.repair_latex_text(old)
+                    if new != old:
+                        patch[k] = new
+            old_opts = r.get("custom_options") or []
+            if old_opts:
+                new_opts = [mathfmt.repair_latex_text(str(o)) for o in old_opts]
+                if new_opts != old_opts:
+                    patch["custom_options"] = new_opts
+            if patch:
+                db.update("handout_items", r["id"], patch)
+                fixed_hi += 1
+
+    return {"ok": True, "fixed_book_questions": fixed_bq, "fixed_wrong_items": fixed_wi, "fixed_handout_items": fixed_hi}

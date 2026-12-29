@@ -19,9 +19,8 @@ from pathlib import Path
 import httpx
 from PIL import Image
 
+from .. import layout_grounding, mathfmt
 from .base import ERROR_TAGS, QTYPES, EngineError, QuestionPipelineAdapter, QuotaExceeded, VLMBaseEngine, _bbox, _strs, _tags
-
-_Q_START_RE = re.compile(r"^\s*(?:第\s*\d+\s*题(?!\s*[图表])|例\s*\d+|变式\s*\d+|\d{1,2}\s*(?:[\.、．](?!\d)|[\)）]))")
 
 
 def _b64(p: Path) -> tuple[str, str]:
@@ -29,105 +28,77 @@ def _b64(p: Path) -> tuple[str, str]:
     return mime, base64.b64encode(p.read_bytes()).decode()
 
 
-def _norm_mineru_bbox(bbox: list | tuple, page_w: float, page_h: float) -> list[float] | None:
-    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
-        return None
-    try:
-        x0, y0, x1, y1 = [float(v) for v in bbox]
-    except (TypeError, ValueError):
-        return None
-    # MinerU 4.3 MiddleJson 输出 0~1 归一化坐标；兼容 0~1000 或像素坐标
-    if max(x0, y0, x1, y1) <= 1.05 and min(x0, y0, x1, y1) >= -0.05:
-        return _bbox([x0 * 1000, y0 * 1000, x1 * 1000, y1 * 1000])
-    if max(x1, y1) <= 1000 and page_w > 1000:
-        return _bbox([x0, y0, x1, y1])
-    if page_w > 0 and page_h > 0:
-        return _bbox([x0 / page_w * 1000, y0 / page_h * 1000, x1 / page_w * 1000, y1 / page_h * 1000])
-    return _bbox([x0, y0, x1, y1])
-
-
-def _group_mineru_blocks(blocks: list[dict], img_w: int, img_h: int) -> list[dict]:
-    """把 MinerU content_list / layout 块按题号聚合，并保留每组独立配图框。"""
-    groups: list[dict] = []
-    cur: dict | None = None
+def _split_mineru_blocks(blocks: list[dict], img_w: int, img_h: int) -> tuple[list[dict], list[dict]]:
+    kept_items: list[tuple[str, str, list | tuple]] = []
     for blk in blocks:
         if not isinstance(blk, dict):
             continue
         btype = str(blk.get("type") or "text").lower()
         if btype in ("header", "footer", "page_header", "page_footer", "page_number", "page_footnote"):
             continue
-        text = str(blk.get("text") or blk.get("content") or "").strip()
         raw_box = blk.get("bbox")
-        nb = _norm_mineru_bbox(raw_box, float(img_w), float(img_h)) if raw_box else None
-        is_img = btype == "image"
-        starts_new = (not is_img) and bool(_Q_START_RE.match(text))
-        if cur is None or starts_new:
-            if cur is not None:
-                groups.append(cur)
-            cur = {
-                "texts": [text] if text else [],
-                "boxes": [nb] if nb else [],
-                "fig_boxes": [nb] if (is_img and nb) else [],
-            }
+        if not isinstance(raw_box, (list, tuple)) or len(raw_box) != 4:
+            continue
+        text = str(blk.get("text") or blk.get("content") or "").strip()
+        if btype != "image" and not text:
+            continue
+        kept_items.append((btype, text, raw_box))
+
+    # 整页级坐标统一归一化：兼容 0~1（MinerU 4.3）、0~1000（MinerU Cloud v4）与像素坐标，杜绝二次缩放
+    normed = layout_grounding.normalize_page_bboxes(
+        [it[2] for it in kept_items], img_w, img_h, allow_axis_swap=False
+    )
+    text_blocks: list[dict] = []
+    pic_blocks: list[dict] = []
+    for (btype, text, _raw), nb in zip(kept_items, normed):
+        if not nb:
+            continue
+        if btype == "image":
+            pic_blocks.append({"bbox": nb, "type": "image"})
         else:
-            if text:
-                cur["texts"].append(text)
-            if nb:
-                cur["boxes"].append(nb)
-                if is_img:
-                    cur["fig_boxes"].append(nb)
-    if cur is not None:
-        groups.append(cur)
-    return groups
-
-
-def _merge_boxes(boxes: list[list[float]]) -> list[float] | None:
-    if not boxes:
-        return None
-    return [
-        round(min(b[0] for b in boxes), 1),
-        round(min(b[1] for b in boxes), 1),
-        round(max(b[2] for b in boxes), 1),
-        round(max(b[3] for b in boxes), 1),
-    ]
+            text_blocks.append({"text": text, "type": btype, "bbox": nb})
+    return text_blocks, pic_blocks
 
 
 def _blocks_to_cuts(blocks: list[dict], img_w: int, img_h: int, subject: str) -> list[dict]:
-    """把 MinerU content_list / layout 块按题号规则聚合为切题框。"""
-    groups = _group_mineru_blocks(blocks, img_w, img_h)
-    cuts = []
-    for idx, g in enumerate(groups, 1):
-        box = _merge_boxes(g["boxes"])
-        if box is None:
-            n = max(1, len(groups))
-            y0 = round(40 + (idx - 1) * (900 / n), 1)
-            box = [40.0, y0, 960.0, round(min(970.0, y0 + 860 / n), 1)]
-        joined = " ".join(g["texts"]).strip()
-        cuts.append(
-            {
-                "seq_no": idx,
-                "bbox": box,
-                "preview_text": (joined[:50] if joined else f"[{subject}] 第 {idx} 题区域"),
-            }
-        )
-    return cuts  # 什么都没识别到就返回空，由调用方报失败，不拿整页冒充一道题
+    """把 MinerU content_list / layout 块按双栏 + 题号规则聚合为精准切题框。"""
+    text_blocks, pic_blocks = _split_mineru_blocks(blocks, img_w, img_h)
+    grouped = layout_grounding.group_layout_blocks(text_blocks, pic_blocks, subject)
+    return [
+        {
+            "seq_no": idx,
+            "bbox": g["bbox"],
+            "preview_text": (g.get("preview_text") or g.get("stem_text") or f"[{subject}] 第 {idx} 题区域")[:60],
+        }
+        for idx, g in enumerate(grouped, 1)
+        if g.get("bbox")
+    ]
 
 
 def _blocks_to_questions(blocks: list[dict], md_text: str, img_w: int, img_h: int, subject: str) -> list[dict]:
-    groups = _group_mineru_blocks(blocks, img_w, img_h)
-    if len(groups) <= 1 and md_text.strip():
-        parts = [p.strip() for p in re.split(r"\n(?=(?:例\s*\d+|变式\s*\d+|\d{1,2}\s*[\.、\)）]))", md_text) if p.strip()]
+    text_blocks, pic_blocks = _split_mineru_blocks(blocks, img_w, img_h)
+    grouped = layout_grounding.group_layout_blocks(text_blocks, pic_blocks, subject)
+    if len(grouped) <= 1 and md_text.strip():
+        parts = [
+            p.strip()
+            for p in re.split(
+                r"\n(?=[【\[（(]?(?:例|典例|变式|针对训练)\s*\d+[】\]）)]?|\d{1,2}\s*[\.、\)）])",
+                md_text,
+            )
+            if p.strip()
+        ]
         if len(parts) > 1:
             out = []
-            for idx, part in enumerate(parts[:10], 1):
+            for idx, part in enumerate(parts[:12], 1):
                 y0 = round(40 + (idx - 1) * (900 / len(parts)), 1)
                 y1 = round(min(970.0, y0 + 860 / len(parts)), 1)
+                stem, opts = mathfmt.split_options(mathfmt.repair_latex_text(part))
                 out.append(
                     {
                         "label": f"题 {idx}",
-                        "stem_text": part,
-                        "qtype": "选择题" if ("A." in part or "A．" in part) else "解答题",
-                        "options": [],
+                        "stem_text": stem,
+                        "qtype": "选择题" if len(opts) >= 2 else "解答题",
+                        "options": opts,
                         "difficulty": 3,
                         "knowledge_points": [f"{subject}教辅题"],
                         "answer_text": "",
@@ -138,32 +109,22 @@ def _blocks_to_questions(blocks: list[dict], md_text: str, img_w: int, img_h: in
                     }
                 )
             return out
-
-    out = []
-    n = max(1, len(groups))
-    for idx, g in enumerate(groups, 1):
-        box = _merge_boxes(g["boxes"])
-        if box is None:
-            y0 = round(40 + (idx - 1) * (900 / n), 1)
-            box = [40.0, y0, 960.0, round(min(970.0, y0 + 860 / n), 1)]
-        stem = "\n".join(g["texts"]).strip() or md_text[:500]
-        fig_box = _merge_boxes(g["fig_boxes"])
-        out.append(
-            {
-                "label": f"题 {idx}",
-                "stem_text": stem,
-                "qtype": "选择题" if ("A." in stem or "A．" in stem) else "解答题",
-                "options": [],
-                "difficulty": 3,
-                "knowledge_points": [f"{subject}教辅题"],
-                "answer_text": "",
-                "analysis_text": "",
-                "bbox": box,
-                "figure_bbox": fig_box,
-                "chapter": "",
-            }
-        )
-    return out
+    return [
+        {
+            "label": g["label"],
+            "stem_text": g["stem_text"],
+            "qtype": g["qtype"],
+            "options": g["options"],
+            "difficulty": g["difficulty"],
+            "knowledge_points": g["knowledge_points"],
+            "answer_text": g["answer_text"],
+            "analysis_text": g["analysis_text"],
+            "bbox": g["bbox"],
+            "figure_bbox": g["figure_bbox"],
+            "chapter": g.get("chapter") or "",
+        }
+        for g in grouped
+    ]
 
 
 class GeminiAPIEngine(VLMBaseEngine):
